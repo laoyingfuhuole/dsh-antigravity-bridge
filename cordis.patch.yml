@@ -1,0 +1,7 @@
+# dsh-antigravity-bridge bundle layer
+# Mounts a local-only Unix Domain Socket bridge inside the DSH Host so
+# Antigravity (or another authorized local orchestrator) can dispatch tasks
+# directly into native Desktop workspaces while reusing DSH models and plugins.
+- insert:
+    - id: antigravity-bridge
+      name: dsh-antigravity-bridge

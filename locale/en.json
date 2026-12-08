@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Antigravity Local Workspace Bridge",
+    "description": "Exposes a user-only 0600 Unix domain socket inside DSH Desktop so Antigravity or another local orchestrator can create and resume native workspace conversations with your installed plugins and official models."
+  }
+}

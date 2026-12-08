@@ -1,0 +1,349 @@
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { chmod, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { join } from "node:path";
+import { BridgeHttpError } from "./bridge-service.js";
+import { resolveBridgePaths } from "./paths.js";
+
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
+
+function safeTokenMatch(provided, expected) {
+  if (typeof provided !== "string" || typeof expected !== "string") return false;
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+function sendJson(res, status, payload) {
+  if (res.writableEnded || res.destroyed) return;
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": Buffer.byteLength(body),
+    "cache-control": "no-store",
+  });
+  res.end(body);
+}
+
+async function readJsonBody(req) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > MAX_BODY_BYTES) {
+      throw new BridgeHttpError(413, "bridge/payload-too-large", "Request body exceeds 2 MiB limit");
+    }
+    chunks.push(chunk);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (raw.length === 0) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new BridgeHttpError(400, "bridge/bad-request", "JSON body must be an object");
+    }
+    return parsed;
+  } catch (error) {
+    if (error instanceof BridgeHttpError) throw error;
+    throw new BridgeHttpError(400, "bridge/invalid-json", `Invalid JSON body: ${error.message}`);
+  }
+}
+
+function parseIntQuery(value) {
+  if (value === null || value === "") return undefined;
+  const parsed = Number.parseInt(value, 10);
+  return Number.isSafeInteger(parsed) ? parsed : undefined;
+}
+
+function mapErrorToHttp(error) {
+  if (error instanceof BridgeHttpError) {
+    return {
+      status: error.status,
+      body: {
+        ok: false,
+        error: {
+          code: error.code,
+          message: error.message,
+          ...(error.details !== undefined ? { details: error.details } : {}),
+        },
+      },
+    };
+  }
+
+  const code = typeof error?.code === "string" ? error.code : "bridge/internal";
+  let status = 500;
+  if (code.includes("not-found")) status = 404;
+  else if (code.includes("bad-request") || code.includes("invalid")) status = 400;
+  else if (code.includes("busy") || code.includes("conflict")) status = 409;
+  else if (code.includes("timeout")) status = 408;
+  else if (code.includes("cancelled") || error?.name === "AbortError") status = 499;
+
+  return {
+    status,
+    body: {
+      ok: false,
+      error: {
+        code,
+        message: error instanceof Error ? error.message : String(error),
+      },
+    },
+  };
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+}
+
+async function cleanupDeadSockets(runtimeDir, keepFilename) {
+  let entries;
+  try {
+    entries = await readdir(runtimeDir);
+  } catch {
+    return;
+  }
+  for (const name of entries) {
+    if (name === keepFilename || !name.endsWith(".sock")) continue;
+    const match = /^(?:b|bridge)-(\d+)-[a-f0-9]+\.sock$/i.exec(name);
+    if (!match) continue;
+    const pid = Number.parseInt(match[1], 10);
+    if (!isPidAlive(pid)) {
+      await rm(join(runtimeDir, name), { force: true }).catch(() => {});
+    }
+  }
+}
+
+export async function startBridgeSocketServer(service, options = {}) {
+  const token = options.token ?? randomBytes(32).toString("hex");
+  const instanceId = randomUUID();
+  const instanceTag = instanceId.slice(0, 6);
+  const paths = resolveBridgePaths({ ...options, instanceTag });
+
+  await mkdir(paths.runtimeDir, { recursive: true, mode: 0o700 });
+  await chmod(paths.runtimeDir, 0o700).catch(() => {});
+  await cleanupDeadSockets(paths.runtimeDir, `b-${process.pid}-${instanceTag}.sock`);
+  await rm(paths.socketPath, { force: true }).catch(() => {});
+
+  const server = createServer(async (req, res) => {
+    const authHeader = req.headers.authorization ?? "";
+    const providedToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+    if (!safeTokenMatch(providedToken, token)) {
+      sendJson(res, 401, {
+        ok: false,
+        error: { code: "bridge/unauthorized", message: "Missing or invalid Bearer token" },
+      });
+      return;
+    }
+
+    const abortController = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) {
+        abortController.abort(new Error("Client disconnected"));
+      }
+    };
+    res.on("close", onClose);
+
+    try {
+      const url = new URL(req.url ?? "/", "http://dsh-antigravity-bridge.local");
+      const method = (req.method ?? "GET").toUpperCase();
+      const pathname = url.pathname.replace(/\/+$/, "") || "/";
+
+      if (method === "GET" && pathname === "/health") {
+        sendJson(res, 200, await service.health());
+        return;
+      }
+
+      if (method === "GET" && pathname === "/workspaces") {
+        sendJson(res, 200, { ok: true, ...service.listWorkspaces() });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/models") {
+        const provider = url.searchParams.get("provider") ?? undefined;
+        const all = url.searchParams.get("all") === "1" || url.searchParams.get("all") === "true";
+        sendJson(res, 200, { ok: true, ...(await service.listModels({ provider, all })) });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/sessions") {
+        const workspace = url.searchParams.get("workspace") ?? undefined;
+        const limit = parseIntQuery(url.searchParams.get("limit"));
+        const includeArchived =
+          url.searchParams.get("includeArchived") === "1" ||
+          url.searchParams.get("includeArchived") === "true";
+        sendJson(res, 200, {
+          ok: true,
+          ...(await service.listSessions(
+            { workspace, limit, includeArchived },
+            abortController.signal
+          )),
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/sessions") {
+        const body = await readJsonBody(req);
+        sendJson(res, 201, { ok: true, ...(await service.createSession(body)) });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/run") {
+        const body = await readJsonBody(req);
+        sendJson(res, 200, { ok: true, ...(await service.runTask(body, abortController.signal)) });
+        return;
+      }
+
+      const sessionMatch = /^\/sessions\/([^/]+)(?:\/([^/]+))?$/.exec(pathname);
+      if (sessionMatch) {
+        const sessionId = decodeURIComponent(sessionMatch[1]);
+        const action = sessionMatch[2] ?? "";
+
+        if (method === "GET" && (action === "" || action === "state")) {
+          sendJson(res, 200, {
+            ok: true,
+            ...(await service.getSessionState(sessionId, abortController.signal)),
+          });
+          return;
+        }
+
+        if (method === "GET" && action === "history") {
+          const limit = parseIntQuery(url.searchParams.get("limit"));
+          const beforeSeq = parseIntQuery(url.searchParams.get("beforeSeq"));
+          const throughSeq = parseIntQuery(url.searchParams.get("throughSeq"));
+          sendJson(res, 200, {
+            ok: true,
+            ...(await service.getSessionHistory(
+              sessionId,
+              { limit, beforeSeq, throughSeq },
+              abortController.signal
+            )),
+          });
+          return;
+        }
+
+        if (method === "POST" && action === "prompt") {
+          const body = await readJsonBody(req);
+          sendJson(res, 200, {
+            ok: true,
+            ...(await service.promptSession(sessionId, body, abortController.signal)),
+          });
+          return;
+        }
+
+        if (method === "POST" && action === "wait") {
+          const body = await readJsonBody(req);
+          sendJson(res, 200, {
+            ok: true,
+            ...(await service.waitSession(sessionId, body, abortController.signal)),
+          });
+          return;
+        }
+
+        if (method === "POST" && action === "cancel") {
+          sendJson(res, 200, { ok: true, ...service.cancelSession(sessionId) });
+          return;
+        }
+
+        if (method === "POST" && action === "rename") {
+          const body = await readJsonBody(req);
+          sendJson(res, 200, { ok: true, ...(await service.renameSession(sessionId, body.title)) });
+          return;
+        }
+
+        if (method === "POST" && action === "answer") {
+          const body = await readJsonBody(req);
+          sendJson(res, 200, { ok: true, ...(await service.answerQuestion(sessionId, body)) });
+          return;
+        }
+      }
+
+      sendJson(res, 404, {
+        ok: false,
+        error: { code: "bridge/route-not-found", message: `Unknown route ${method} ${pathname}` },
+      });
+    } catch (error) {
+      const mapped = mapErrorToHttp(error);
+      sendJson(res, mapped.status, mapped.body);
+    } finally {
+      res.off("close", onClose);
+    }
+  });
+
+  await new Promise((resolveListen, rejectListen) => {
+    const onError = (err) => {
+      server.off("listening", onListening);
+      rejectListen(err);
+    };
+    const onListening = () => {
+      server.off("error", onError);
+      resolveListen();
+    };
+    server.once("error", onError);
+    server.once("listening", onListening);
+    server.listen(paths.socketPath);
+  });
+
+  await chmod(paths.socketPath, 0o600);
+
+  const statePayload = {
+    version: 1,
+    instanceId,
+    pluginVersion: service.pluginVersion,
+    pid: process.pid,
+    startedAt: service.startedAt,
+    socketPath: paths.socketPath,
+    token,
+    defaults: { ...service.defaults },
+  };
+
+  const tmpStatePath = `${paths.statePath}.${process.pid}.${instanceId}.tmp`;
+  await writeFile(tmpStatePath, `${JSON.stringify(statePayload, null, 2)}\n`, { mode: 0o600 });
+  await chmod(tmpStatePath, 0o600);
+  await rename(tmpStatePath, paths.statePath);
+
+  let closed = false;
+  async function close() {
+    if (closed) return;
+    closed = true;
+
+    await new Promise((resolveClose) => {
+      server.close(() => resolveClose());
+      if (typeof server.closeIdleConnections === "function") {
+        server.closeIdleConnections();
+      }
+    });
+
+    // Always remove our own instance socket, but only unlink state.json if we
+    // still own it (prevents clobbering an overlapping HMR successor).
+    await rm(paths.socketPath, { force: true }).catch(() => {});
+
+    let stillOwner = true;
+    try {
+      const current = JSON.parse(await readFile(paths.statePath, "utf8"));
+      if (current?.instanceId && current.instanceId !== instanceId) {
+        stillOwner = false;
+      }
+    } catch {
+      // Ignore missing or unreadable state file.
+    }
+
+    if (stillOwner) {
+      await rm(paths.statePath, { force: true }).catch(() => {});
+    }
+  }
+
+  return {
+    instanceId,
+    socketPath: paths.socketPath,
+    statePath: paths.statePath,
+    token,
+    server,
+    close,
+  };
+}

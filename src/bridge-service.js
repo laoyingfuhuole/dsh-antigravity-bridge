@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { realpath } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { resolve } from "node:path";
+import { resolveImageParts } from "./attachments.js";
 import {
   extractAssistantReplies,
+  extractPendingApprovals,
   extractPendingQuestions,
   formatEventRecord,
   serializeWorkspace,
@@ -14,6 +16,7 @@ import {
   listAvailableModels,
   resolveOfficialModelSelection,
 } from "./model-resolver.js";
+import { resolveDesktopProfilePackagePath } from "./paths.js";
 import {
   DEFAULT_PERMISSION_PRESET,
   applySessionPermissionPreset,
@@ -69,11 +72,45 @@ function sleep(ms, signal) {
   });
 }
 
+async function detectSafetyNetEnabled(ctx) {
+  // 1. Check live Cordis loader entries if available.
+  const loader = softGet(ctx, "loader");
+  if (loader && typeof loader.entries === "function") {
+    try {
+      for (const entry of loader.entries()) {
+        const id = String(entry?.options?.id ?? entry?.id ?? "");
+        const name = String(entry?.options?.name ?? entry?.name ?? "");
+        if (id.includes("cc-safety-net") || name.includes("cc-safety-net")) {
+          if (entry?.options?.disabled === true || entry?.disabled === true) return false;
+          return true;
+        }
+      }
+    } catch {
+      // Fallback to inspecting desktop profile manifest below.
+    }
+  }
+
+  // 2. Fallback: inspect desktop profile package.json bundles.
+  try {
+    const pkgPath = resolveDesktopProfilePackagePath();
+    const pkg = JSON.parse(await readFile(pkgPath, "utf8"));
+    const bundles = pkg?.dsh?.profile?.bundles;
+    if (Array.isArray(bundles)) {
+      return bundles.includes("cc-safety-net");
+    }
+  } catch {
+    // Unknown in isolated or test environments.
+  }
+
+  return null;
+}
+
 export class AntigravityBridgeService {
   constructor(ctx, config = {}) {
     this.ctx = ctx;
     this.startedAt = new Date().toISOString();
-    this.pluginVersion = config.pluginVersion ?? "0.1.0";
+    this.pluginVersion = config.pluginVersion ?? "0.2.0";
+    this.transport = config.transport ?? (process.platform === "win32" ? "named-pipe" : "unix-socket");
     this.defaults = {
       provider: config.defaultProvider ?? DEFAULT_OFFICIAL_PROVIDER_CANDIDATES[0],
       model: config.defaultModel ?? DEFAULT_MODEL_ID,
@@ -90,21 +127,26 @@ export class AntigravityBridgeService {
     const workspaces = this.ctx.workspaceRegistry.list();
     const liveAgents = typeof this.ctx.agents.list === "function" ? this.ctx.agents.list() : [];
     const { providers, models, errors } = await listAvailableModels(this.ctx.llm, {});
+    const safetyNetEnabled = await detectSafetyNetEnabled(this.ctx);
 
     return {
       ok: true,
       plugin: "dsh-antigravity-bridge",
       pluginVersion: this.pluginVersion,
       pid: process.pid,
+      platform: process.platform,
+      transport: this.transport,
       startedAt: this.startedAt,
       defaults: { ...this.defaults },
       workspaceCount: workspaces.length,
       liveAgentCount: liveAgents.length,
+      safetyNetEnabled,
       officialProviders: providers,
       officialModels: models.map((m) => ({
         provider: m.provider,
         id: m.id,
         name: m.name,
+        inputModalities: m.inputModalities ?? null,
         reasoningEfforts: m.reasoningEfforts?.map((e) => e.id) ?? null,
       })),
       modelErrors: errors.length > 0 ? errors : undefined,
@@ -145,7 +187,13 @@ export class AntigravityBridgeService {
     if (byLowerTitle) return byLowerTitle;
 
     // 3. Canonical path match
-    if (query.startsWith("/") || query.startsWith("~") || query.includes("/")) {
+    if (
+      query.startsWith("/") ||
+      query.startsWith("~") ||
+      query.includes("/") ||
+      query.includes("\\") ||
+      /^[a-zA-Z]:/.test(query)
+    ) {
       const normalized = await canonicalizePath(query);
       if (typeof this.ctx.workspaceRegistry.resolveByPath === "function") {
         const resolved = await this.ctx.workspaceRegistry.resolveByPath(normalized);
@@ -357,6 +405,74 @@ export class AntigravityBridgeService {
     };
   }
 
+  async readPendingApprovals(sessionId, signal) {
+    try {
+      const page = await this.ctx.sessionController.historyController.events(
+        { address: { kind: "session", sessionId }, maxMessages: 80 },
+        signal
+      );
+      return extractPendingApprovals(page?.records ?? []);
+    } catch {
+      return [];
+    }
+  }
+
+  subscribeSessionEvents(sessionId, afterSeq, emit) {
+    if (typeof this.ctx.on !== "function" || typeof emit !== "function") {
+      return () => {};
+    }
+
+    const disposes = [];
+    const seenSeqs = new Set();
+    const toolNameByCallId = new Map();
+
+    try {
+      const offEvent = this.ctx.on(
+        "session/event",
+        (session, event) => {
+          if (!session || String(session.id) !== sessionId) return;
+          if (typeof event?.seq === "number") {
+            if (event.seq <= afterSeq || seenSeqs.has(event.seq)) return;
+            seenSeqs.add(event.seq);
+          }
+          const formatted = formatEventRecord(event);
+          if (formatted) {
+            if (formatted.role === "tool_call" && formatted.callId && formatted.name) {
+              toolNameByCallId.set(String(formatted.callId), formatted.name);
+            } else if (formatted.role === "tool_result" && !formatted.name && formatted.callId) {
+              formatted.name = toolNameByCallId.get(String(formatted.callId)) ?? null;
+            }
+            emit({ type: "event", sessionId, event: formatted });
+          }
+        },
+        { global: true }
+      );
+      if (typeof offEvent === "function") disposes.push(offEvent);
+
+      const offStatus = this.ctx.on(
+        "agent/status",
+        ({ agent, status }) => {
+          if (!agent || String(agent.id) !== sessionId) return;
+          emit({ type: "status", sessionId, status, running: status === "running" });
+        },
+        { global: true }
+      );
+      if (typeof offStatus === "function") disposes.push(offStatus);
+    } catch {
+      // Ignore if host context does not support global event subscriptions.
+    }
+
+    return () => {
+      for (const dispose of disposes.splice(0).reverse()) {
+        try {
+          dispose();
+        } catch {
+          // Ignore cleanup errors.
+        }
+      }
+    };
+  }
+
   async getSessionState(sessionId, signal = new AbortController().signal) {
     const controller = this.ctx.sessionController;
     const state = await controller.stateController.state({ sessionId }, signal);
@@ -388,16 +504,22 @@ export class AntigravityBridgeService {
         .list()
         .find((ws) => Array.isArray(ws.sessionIds) && ws.sessionIds.includes(sessionId)) ?? null;
 
+    const archived = (this.ctx.workspaceRegistry.archivedSessionIds ?? []).includes(sessionId);
+    const pinned = (this.ctx.workspaceRegistry.pinnedSessionIds ?? []).includes(sessionId);
     const pendingQuestions = extractPendingQuestions(projections);
+    const pendingApprovals = await this.readPendingApprovals(sessionId, signal);
 
     return {
       sessionId,
       workspace: workspace ? { workspaceId: String(workspace.id), title: workspace.title, path: workspace.path } : null,
       title: projections?.values?.sessionTitle?.title ?? projections?.values?.title ?? null,
+      archived,
+      pinned,
       model: currentModel,
       permissionPreset,
       state,
       pendingQuestions,
+      pendingApprovals,
     };
   }
 
@@ -428,13 +550,18 @@ export class AntigravityBridgeService {
     const extracted = extractAssistantReplies(waitResult.output);
 
     let pendingQuestions = [];
-    if (waitResult.reason === "input-required") {
+    let pendingApprovals = [];
+    if (
+      waitResult.reason === "input-required" ||
+      (Array.isArray(waitResult.state?.pendingInput) && waitResult.state.pendingInput.length > 0)
+    ) {
       try {
         const projections = await controller.historyController.projections({ sessionId }, signal);
         pendingQuestions = extractPendingQuestions(projections);
       } catch {
         pendingQuestions = [];
       }
+      pendingApprovals = await this.readPendingApprovals(sessionId, signal);
     }
 
     return {
@@ -447,14 +574,74 @@ export class AntigravityBridgeService {
       messages: extracted.messages,
       truncated: extracted.truncated,
       pendingQuestions,
+      pendingApprovals,
     };
+  }
+
+  async streamSession(sessionId, options = {}, emit, signal = new AbortController().signal) {
+    const initial = await this.getSessionState(sessionId, signal);
+    const afterSeq =
+      Number.isInteger(options.afterSeq) && options.afterSeq >= -1
+        ? options.afterSeq
+        : initial.state.cursor;
+
+    emit({
+      type: "state",
+      sessionId,
+      workspace: initial.workspace,
+      title: initial.title,
+      model: initial.model,
+      permissionPreset: initial.permissionPreset,
+      state: initial.state,
+      pendingQuestions: initial.pendingQuestions,
+      pendingApprovals: initial.pendingApprovals,
+    });
+
+    const unsubscribe = this.subscribeSessionEvents(sessionId, afterSeq, emit);
+    try {
+      const done = await this.waitSession(
+        sessionId,
+        {
+          afterSeq,
+          timeoutMs: options.timeoutMs,
+          maxMessages: options.maxMessages,
+        },
+        signal
+      );
+      emit({ type: "done", ...done });
+      return done;
+    } finally {
+      unsubscribe();
+    }
   }
 
   async promptSession(sessionId, options = {}, signal = new AbortController().signal) {
     const text = typeof options.text === "string" ? options.text : "";
-    if (text.trim().length === 0) {
-      throw new BridgeHttpError(400, "bridge/bad-request", "text must be a non-empty string");
+    let imageParts = [];
+    if (Array.isArray(options.images) && options.images.length > 0) {
+      try {
+        imageParts = await resolveImageParts(options.images);
+      } catch (error) {
+        throw new BridgeHttpError(
+          400,
+          "bridge/invalid-image",
+          error instanceof Error ? error.message : String(error)
+        );
+      }
     }
+
+    if (text.trim().length === 0 && imageParts.length === 0) {
+      throw new BridgeHttpError(
+        400,
+        "bridge/bad-request",
+        "prompt requires non-empty text or at least one image"
+      );
+    }
+
+    const content = [
+      ...(text.trim().length > 0 ? [{ type: "text", text }] : []),
+      ...imageParts,
+    ];
 
     const controller = this.ctx.sessionController;
     const agent = await this.resolveLiveAgent(sessionId);
@@ -474,72 +661,97 @@ export class AntigravityBridgeService {
         : `ag-${randomUUID()}`;
     const mode = options.mode === "steer" ? "steer" : "queue";
 
-    const ack = await controller.commands.prompt(
-      {
-        sessionId,
-        requestId,
-        content: [{ type: "text", text }],
-        mode,
-      },
-      {
-        kind: "user",
-        rpcId: requestId,
-      }
-    );
-
     const shouldWait = options.wait !== false;
-    if (!shouldWait) {
+    const unsubscribe =
+      shouldWait && typeof options.onEvent === "function"
+        ? this.subscribeSessionEvents(sessionId, beforeSeq, options.onEvent)
+        : () => {};
+
+    try {
+      const ack = await controller.commands.prompt(
+        {
+          sessionId,
+          requestId,
+          content,
+          mode,
+        },
+        {
+          kind: "user",
+          rpcId: requestId,
+        }
+      );
+
+      if (typeof options.onEvent === "function") {
+        options.onEvent({
+          type: "started",
+          sessionId,
+          requestId,
+          beforeSeq,
+          mode,
+          imageCount: imageParts.length,
+          model: appliedModel,
+          permission: appliedPermission,
+          warnings: warnings.length > 0 ? warnings : undefined,
+        });
+      }
+
+      if (!shouldWait) {
+        return {
+          sessionId,
+          accepted: Boolean(ack?.accepted ?? true),
+          requestId,
+          beforeSeq,
+          mode,
+          imageCount: imageParts.length,
+          model: appliedModel,
+          permission: appliedPermission,
+          warnings: warnings.length > 0 ? warnings : undefined,
+        };
+      }
+
+      const totalTimeoutMs =
+        Number.isInteger(options.timeoutMs) && options.timeoutMs > 0
+          ? Math.min(options.timeoutMs, 3_600_000)
+          : 300_000;
+      const deadlineMs = Date.now() + totalTimeoutMs;
+
+      // Guard against the tiny microtask gap between prompt admission and turn start.
+      let result;
+      for (let attempt = 0; attempt < 15; attempt++) {
+        const remainingMs = Math.max(1000, deadlineMs - Date.now());
+        result = await this.waitSession(
+          sessionId,
+          {
+            afterSeq: beforeSeq,
+            timeoutMs: remainingMs,
+            maxMessages: options.maxMessages,
+          },
+          signal
+        );
+
+        const hasWorkQueuedOrUnstarted =
+          result.reason === "idle" &&
+          result.messages.length === 0 &&
+          result.state.cursor <= beforeSeq &&
+          Date.now() < deadlineMs;
+
+        if (!hasWorkQueuedOrUnstarted) break;
+        await sleep(50, signal);
+      }
+
       return {
-        sessionId,
+        ...result,
         accepted: Boolean(ack?.accepted ?? true),
         requestId,
         beforeSeq,
-        mode,
+        imageCount: imageParts.length,
         model: appliedModel,
         permission: appliedPermission,
         warnings: warnings.length > 0 ? warnings : undefined,
       };
+    } finally {
+      unsubscribe();
     }
-
-    const totalTimeoutMs =
-      Number.isInteger(options.timeoutMs) && options.timeoutMs > 0
-        ? Math.min(options.timeoutMs, 3_600_000)
-        : 300_000;
-    const deadlineMs = Date.now() + totalTimeoutMs;
-
-    // Guard against the tiny microtask gap between prompt admission and turn start.
-    let result;
-    for (let attempt = 0; attempt < 15; attempt++) {
-      const remainingMs = Math.max(1000, deadlineMs - Date.now());
-      result = await this.waitSession(
-        sessionId,
-        {
-          afterSeq: beforeSeq,
-          timeoutMs: remainingMs,
-          maxMessages: options.maxMessages,
-        },
-        signal
-      );
-
-      const hasWorkQueuedOrUnstarted =
-        result.reason === "idle" &&
-        result.messages.length === 0 &&
-        result.state.cursor <= beforeSeq &&
-        Date.now() < deadlineMs;
-
-      if (!hasWorkQueuedOrUnstarted) break;
-      await sleep(50, signal);
-    }
-
-    return {
-      ...result,
-      accepted: Boolean(ack?.accepted ?? true),
-      requestId,
-      beforeSeq,
-      model: appliedModel,
-      permission: appliedPermission,
-      warnings: warnings.length > 0 ? warnings : undefined,
-    };
   }
 
   async runTask(options = {}, signal = new AbortController().signal) {
@@ -568,11 +780,13 @@ export class AntigravityBridgeService {
       sessionId,
       {
         text: options.text,
+        images: options.images,
         mode: options.mode,
         wait: options.wait,
         timeoutMs: options.timeoutMs,
         maxMessages: options.maxMessages,
         requestId: options.requestId,
+        onEvent: options.onEvent,
         // Avoid re-applying model/permission twice when we just created the session.
         ...(createdInfo
           ? {}
@@ -586,15 +800,40 @@ export class AntigravityBridgeService {
       signal
     );
 
+    const warnings = [...(createdInfo?.warnings ?? []), ...(promptResult.warnings ?? [])];
+
+    let archived = false;
+    let archiveSkippedReason = undefined;
+    if (options.autoArchive === true && options.wait !== false) {
+      const cleanCompletion =
+        promptResult.reason === "idle" &&
+        (promptResult.pendingQuestions?.length ?? 0) === 0 &&
+        (promptResult.pendingApprovals?.length ?? 0) === 0;
+      if (cleanCompletion) {
+        try {
+          await this.archiveSession(sessionId, { stopActivity: false });
+          archived = true;
+        } catch (error) {
+          archiveSkippedReason = error instanceof Error ? error.message : String(error);
+          warnings.push(`autoArchive failed: ${archiveSkippedReason}`);
+        }
+      } else {
+        archiveSkippedReason = `kept visible in sidebar because stopping reason was "${promptResult.reason}"`;
+      }
+    }
+
     return {
       ...promptResult,
       created: createdInfo !== null,
       workspace: createdInfo?.workspace ?? undefined,
       title: createdInfo?.title ?? undefined,
-      warnings:
-        [...(createdInfo?.warnings ?? []), ...(promptResult.warnings ?? [])].length > 0
-          ? [...(createdInfo?.warnings ?? []), ...(promptResult.warnings ?? [])]
-          : undefined,
+      ...(options.autoArchive === true
+        ? {
+            archived,
+            ...(archiveSkippedReason ? { archiveSkippedReason } : {}),
+          }
+        : {}),
+      warnings: warnings.length > 0 ? warnings : undefined,
     };
   }
 
@@ -614,7 +853,15 @@ export class AntigravityBridgeService {
     };
 
     const page = await controller.historyController.events(request, signal);
+    const toolNameByCallId = new Map();
     const records = (page.records ?? []).map(formatEventRecord).filter(Boolean);
+    for (const rec of records) {
+      if (rec.role === "tool_call" && rec.callId && rec.name) {
+        toolNameByCallId.set(String(rec.callId), rec.name);
+      } else if (rec.role === "tool_result" && !rec.name && rec.callId) {
+        rec.name = toolNameByCallId.get(String(rec.callId)) ?? null;
+      }
+    }
     return {
       sessionId,
       cursor: page.cursor,
@@ -644,6 +891,73 @@ export class AntigravityBridgeService {
       sessionId,
       title: result?.title ?? title.trim(),
       seq: result?.seq ?? null,
+    };
+  }
+
+  async archiveSession(sessionId, options = {}) {
+    if (typeof this.ctx.workspaceRegistry.archiveSession !== "function") {
+      throw new BridgeHttpError(
+        501,
+        "bridge/archive-unsupported",
+        "workspaceRegistry does not expose archiveSession()"
+      );
+    }
+    await this.ctx.workspaceRegistry.archiveSession(
+      sessionId,
+      options.stopActivity === true ? { stopActivity: true } : {}
+    );
+    return {
+      sessionId,
+      archived: true,
+      archivedSessionIds: [...(this.ctx.workspaceRegistry.archivedSessionIds ?? [])],
+    };
+  }
+
+  async unarchiveSession(sessionId) {
+    if (typeof this.ctx.workspaceRegistry.unarchiveSession !== "function") {
+      throw new BridgeHttpError(
+        501,
+        "bridge/archive-unsupported",
+        "workspaceRegistry does not expose unarchiveSession()"
+      );
+    }
+    await this.ctx.workspaceRegistry.unarchiveSession(sessionId);
+    return {
+      sessionId,
+      archived: false,
+      archivedSessionIds: [...(this.ctx.workspaceRegistry.archivedSessionIds ?? [])],
+    };
+  }
+
+  async pinSession(sessionId) {
+    if (typeof this.ctx.workspaceRegistry.pinSession !== "function") {
+      throw new BridgeHttpError(
+        501,
+        "bridge/pin-unsupported",
+        "workspaceRegistry does not expose pinSession()"
+      );
+    }
+    await this.ctx.workspaceRegistry.pinSession(sessionId);
+    return {
+      sessionId,
+      pinned: true,
+      pinnedSessionIds: [...(this.ctx.workspaceRegistry.pinnedSessionIds ?? [])],
+    };
+  }
+
+  async unpinSession(sessionId) {
+    if (typeof this.ctx.workspaceRegistry.unpinSession !== "function") {
+      throw new BridgeHttpError(
+        501,
+        "bridge/pin-unsupported",
+        "workspaceRegistry does not expose unpinSession()"
+      );
+    }
+    await this.ctx.workspaceRegistry.unpinSession(sessionId);
+    return {
+      sessionId,
+      pinned: false,
+      pinnedSessionIds: [...(this.ctx.workspaceRegistry.pinnedSessionIds ?? [])],
     };
   }
 

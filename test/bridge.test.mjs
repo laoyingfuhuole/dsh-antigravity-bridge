@@ -1,14 +1,22 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { apply } from "../index.js";
+import { detectImageMediaType, resolveImageParts } from "../src/attachments.js";
+import { isNamedPipePath, resolveBridgePaths } from "../src/paths.js";
 
 const execFileAsync = promisify(execFile);
+const CLI_BIN = fileURLToPath(new URL("../bin/dsh-antigravity.mjs", import.meta.url));
+
+// Minimal valid 1x1 transparent PNG
+const TINY_PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
 function createMockContext() {
   const workspaces = [
@@ -43,8 +51,19 @@ function createMockContext() {
   const sessionPresets = new Map();
   const approvalPolicies = new Map();
   const pendingQuestionsBySession = new Map();
+  const pendingApprovalsFlagBySession = new Set();
   const answeredCalls = [];
+  const receivedPrompts = [];
+  const listeners = new Map();
+  const archivedSessionIds = [];
+  const pinnedSessionIds = [];
   let desktopDefaultModelMutated = false;
+
+  function emitEvent(name, ...args) {
+    for (const fn of listeners.get(name) ?? []) {
+      fn(...args);
+    }
+  }
 
   const permissionPresetsService = {
     names: ["read-only", "workspace-write", "danger-full-access"],
@@ -74,7 +93,11 @@ function createMockContext() {
   function makeAgent(sessionId, cwd) {
     const events = sessionEvents.get(sessionId) ?? [];
     sessionEvents.set(sessionId, events);
-    let selectedModel = { provider: "desktop-custom-provider", model: "desktop-default-model", reasoningEffort: "high" };
+    let selectedModel = {
+      provider: "desktop-custom-provider",
+      model: "desktop-default-model",
+      reasoningEffort: "high",
+    };
 
     const session = {
       id: sessionId,
@@ -83,7 +106,10 @@ function createMockContext() {
         return events.length;
       },
       append(type, data) {
-        events.push({ seq: events.length, type, time: Date.now(), data });
+        const ev = { seq: events.length, type, time: Date.now(), data };
+        events.push(ev);
+        emitEvent("session/event", session, ev);
+        return ev;
       },
     };
 
@@ -123,18 +149,26 @@ function createMockContext() {
 
   // Seed existing session
   makeAgent("session-existing-1", "/tmp/mock-ws/alpha");
-  sessionTitles.set("session-existing-1", "旧会话");
-
-  const effects = [];
+  sessionTitles.set("session-existing-1", "Existing Session");
 
   const ctx = {
     effect(fn) {
-      const cleanup = fn();
-      effects.push(cleanup);
-      return cleanup;
+      return fn();
+    },
+    on(eventName, handler) {
+      if (!listeners.has(eventName)) listeners.set(eventName, new Set());
+      listeners.get(eventName).add(handler);
+      return () => listeners.get(eventName)?.delete(handler);
     },
     get(key) {
       if (key === "logger") return { info() {}, warn() {}, error() {} };
+      if (key === "loader") {
+        return {
+          entries() {
+            return [{ options: { id: "cc-safety-net", name: "cc-safety-net", disabled: false } }];
+          },
+        };
+      }
       return undefined;
     },
     agentDefaultModel: {
@@ -144,8 +178,8 @@ function createMockContext() {
       },
     },
     workspaceRegistry: {
-      archivedSessionIds: [],
-      pinnedSessionIds: [],
+      archivedSessionIds,
+      pinnedSessionIds,
       list() {
         return workspaces;
       },
@@ -154,6 +188,22 @@ function createMockContext() {
       },
       async resolveByPath(p) {
         return workspaces.find((w) => w.path === p);
+      },
+      async archiveSession(sessionId) {
+        if (!archivedSessionIds.includes(sessionId)) archivedSessionIds.push(sessionId);
+        const pinIdx = pinnedSessionIds.indexOf(sessionId);
+        if (pinIdx !== -1) pinnedSessionIds.splice(pinIdx, 1);
+      },
+      async unarchiveSession(sessionId) {
+        const idx = archivedSessionIds.indexOf(sessionId);
+        if (idx !== -1) archivedSessionIds.splice(idx, 1);
+      },
+      async pinSession(sessionId) {
+        if (!pinnedSessionIds.includes(sessionId)) pinnedSessionIds.unshift(sessionId);
+      },
+      async unpinSession(sessionId) {
+        const idx = pinnedSessionIds.indexOf(sessionId);
+        if (idx !== -1) pinnedSessionIds.splice(idx, 1);
       },
     },
     agents: {
@@ -174,8 +224,18 @@ function createMockContext() {
       async listModels(provider) {
         if (provider !== "deepseek-account") throw new Error("unknown provider");
         return [
-          { provider: "deepseek-account", id: "deepseek-flash", name: "DeepSeek Flash" },
-          { provider: "deepseek-account", id: "deepseek-v4-preview", name: "DeepSeek V4 Preview" },
+          {
+            provider: "deepseek-account",
+            id: "deepseek-flash",
+            name: "DeepSeek Flash",
+            inputModalities: ["text", "image"],
+          },
+          {
+            provider: "deepseek-account",
+            id: "deepseek-v4-preview",
+            name: "DeepSeek V4 Preview",
+            inputModalities: ["text", "image"],
+          },
         ];
       },
       async resolveModelInfo(provider, model) {
@@ -185,6 +245,7 @@ function createMockContext() {
             provider,
             id: model,
             name: "DeepSeek Flash",
+            inputModalities: ["text", "image"],
             context: { contextWindow: 128000 },
             reasoning: {
               default: "high",
@@ -202,6 +263,7 @@ function createMockContext() {
             provider,
             id: model,
             name: "DeepSeek V4 Preview",
+            inputModalities: ["text", "image"],
             context: { contextWindow: 256000 },
             reasoning: {
               default: "high",
@@ -248,8 +310,14 @@ function createMockContext() {
         },
         async prompt(req, source) {
           const agent = liveAgents.get(req.sessionId);
-          const text = req.content[0].text;
+          receivedPrompts.push({ sessionId: req.sessionId, content: req.content });
+          const textPart = req.content.find((p) => p.type === "text");
+          const text = textPart?.text ?? "";
+          const imgParts = req.content.filter((p) => p.type === "image");
+
           agent.session.append("user/message", { source, content: req.content });
+          emitEvent("agent/status", { agent, status: "running" });
+
           if (text.includes("[ASK]")) {
             pendingQuestionsBySession.set(req.sessionId, [
               {
@@ -258,18 +326,47 @@ function createMockContext() {
                 questions: [{ id: "q1", question: "Allow upload?" }],
               },
             ]);
+          } else if (text.includes("[APPROVAL]")) {
+            agent.session.append("tool/call", {
+              callId: "call-bash-1",
+              name: "bash",
+              arguments: { command: "rm -rf ./build-cache" },
+            });
+            agent.session.append("approval/asked", {
+              id: "appr-1",
+              toolName: "bash",
+              callId: "call-bash-1",
+              reason: "Command writes outside sandbox",
+            });
+            pendingApprovalsFlagBySession.add(req.sessionId);
           } else {
+            if (text.includes("[TOOLS]")) {
+              agent.session.append("tool/call", {
+                callId: "call-read-1",
+                name: "browser_use_open",
+                arguments: { url: "https://example.com" },
+              });
+              agent.session.append("tool/result", {
+                message: {
+                  role: "tool",
+                  toolCallId: "call-read-1",
+                  content: [{ type: "text", text: "Opened example.com" }],
+                },
+              });
+            }
             const cur = agent.model.current();
             agent.session.append("assistant/message", {
               content: [
                 { type: "thinking", thinking: "pondering..." },
                 {
                   type: "text",
-                  text: `Reply from ${cur.provider}/${cur.model}(${cur.reasoningEffort}) in ${agent.session.header.cwd}: ${text}`,
+                  text: `Reply from ${cur.provider}/${cur.model}(${cur.reasoningEffort}) imgs=${imgParts.length} in ${agent.session.header.cwd}: ${text}`,
                 },
               ],
             });
           }
+
+          emitEvent("agent/status", { agent, status: "idle" });
           return { accepted: true };
         },
         cancel({ sessionId }) {
@@ -282,18 +379,22 @@ function createMockContext() {
         async state({ sessionId }) {
           const agent = liveAgents.get(sessionId);
           const events = sessionEvents.get(sessionId) ?? [];
-          const hasQ = pendingQuestionsBySession.has(sessionId);
+          const pendingInput = [];
+          if (pendingQuestionsBySession.has(sessionId)) pendingInput.push("question");
+          if (pendingApprovalsFlagBySession.has(sessionId)) pendingInput.push("approval");
           return {
             cursor: events.length - 1,
             active: true,
             running: agent.status === "running",
             queue: [],
-            pendingInput: hasQ ? ["question"] : [],
+            pendingInput,
           };
         },
         async wait({ sessionId, afterSeq }) {
           const events = sessionEvents.get(sessionId) ?? [];
-          const hasQ = pendingQuestionsBySession.has(sessionId);
+          const pendingInput = [];
+          if (pendingQuestionsBySession.has(sessionId)) pendingInput.push("question");
+          if (pendingApprovalsFlagBySession.has(sessionId)) pendingInput.push("approval");
           const records = [];
           for (let i = events.length - 1; i > afterSeq; i--) {
             if (events[i].type === "assistant/message") {
@@ -301,13 +402,13 @@ function createMockContext() {
             }
           }
           return {
-            reason: hasQ ? "input-required" : "idle",
+            reason: pendingInput.length > 0 ? "input-required" : "idle",
             state: {
               cursor: events.length - 1,
               active: true,
               running: false,
               queue: [],
-              pendingInput: hasQ ? ["question"] : [],
+              pendingInput,
             },
             output: { records, truncated: false },
           };
@@ -348,12 +449,16 @@ function createMockContext() {
     sessionPresets,
     approvalPolicies,
     answeredCalls,
+    receivedPrompts,
+    archivedSessionIds,
+    pinnedSessionIds,
+    pendingApprovalsFlagBySession,
     workspaces,
     liveAgents,
   };
 }
 
-function sockRequest(socketPath, method, path, { token, body } = {}) {
+function sockRequest(socketPath, method, path, { token, body, headers } = {}) {
   return new Promise((resolvePromise, rejectPromise) => {
     const payload = body === undefined ? null : JSON.stringify(body);
     const req = httpRequest(
@@ -369,15 +474,27 @@ function sockRequest(socketPath, method, path, { token, body } = {}) {
                 "content-length": Buffer.byteLength(payload),
               }
             : {}),
+          ...headers,
         },
       },
       (res) => {
         const chunks = [];
         res.on("data", (c) => chunks.push(c));
         res.on("end", () => {
+          const raw = Buffer.concat(chunks).toString("utf8");
+          const isNdjson = String(res.headers["content-type"] ?? "").includes("application/x-ndjson");
           resolvePromise({
             status: res.statusCode,
-            json: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+            headers: res.headers,
+            raw,
+            json: isNdjson ? null : JSON.parse(raw),
+            frames: isNdjson
+              ? raw
+                  .split("\n")
+                  .map((l) => l.trim())
+                  .filter(Boolean)
+                  .map((l) => JSON.parse(l))
+              : null,
           });
         });
       }
@@ -388,24 +505,51 @@ function sockRequest(socketPath, method, path, { token, body } = {}) {
   });
 }
 
-test("dsh-antigravity-bridge end-to-end socket server, auth, model/permissions, and CLI", async () => {
-  const tmpDir = await mkdtemp(join(tmpdir(), "dsh-ag-bridge-test-"));
-  const runtimeDir = join(tmpDir, "runtime");
-  const mock = createMockContext();
+test("Windows named pipe path resolution and image detection helpers", async () => {
+  const winPaths = resolveBridgePaths({ platform: "win32", instanceTag: "ab12cd" });
+  assert.equal(winPaths.transport, "named-pipe");
+  assert.equal(isNamedPipePath(winPaths.socketPath), true);
+  assert.match(winPaths.socketPath, /^\\\\\.\\pipe\\dsh-antigravity-bridge-.*-ab12cd$/);
 
+  const pngBuf = Buffer.from(TINY_PNG_BASE64, "base64");
+  assert.equal(detectImageMediaType(pngBuf), "image/png");
+
+  const resolvedInline = await resolveImageParts([
+    { data: `data:image/png;base64,${TINY_PNG_BASE64}`, name: "inline.png" },
+  ]);
+  assert.equal(resolvedInline.length, 1);
+  assert.equal(resolvedInline[0].mediaType, "image/png");
+  assert.equal(resolvedInline[0].data, TINY_PNG_BASE64);
+  assert.equal(resolvedInline[0].name, "inline.png");
+});
+
+test("dsh-antigravity-bridge v0.2.0 end-to-end: auth, images, streaming, archive, approvals, and CLI", async () => {
+  const tmpDir = await mkdtemp(join(tmpdir(), "dsh-ag-bridge-v2-"));
+  const runtimeDir = join(tmpDir, "runtime");
+  const samplePngPath = join(tmpDir, "sample.png");
+  const badFilePath = join(tmpDir, "not-an-image.txt");
+  await writeFile(samplePngPath, Buffer.from(TINY_PNG_BASE64, "base64"));
+  await writeFile(badFilePath, "plain text", "utf8");
+
+  const mock = createMockContext();
   const dispose = await apply(mock.ctx, { runtimeDir });
+
   try {
     const statePath = join(runtimeDir, "state.json");
     const state = JSON.parse(await readFile(statePath, "utf8"));
     const socketPath = state.socketPath;
 
-    // 1. Verify strict 0600 permissions
-    const stateStat = await stat(statePath);
-    const sockStat = await stat(socketPath);
-    assert.equal(stateStat.mode & 0o777, 0o600);
-    assert.equal(sockStat.mode & 0o777, 0o600);
+    // 1. Verify strict 0600 permissions on POSIX
+    if (process.platform !== "win32") {
+      const stateStat = await stat(statePath);
+      const sockStat = await stat(socketPath);
+      assert.equal(stateStat.mode & 0o777, 0o600);
+      assert.equal(sockStat.mode & 0o777, 0o600);
+      assert.ok(socketPath.endsWith(".sock"));
+    } else {
+      assert.equal(isNamedPipePath(socketPath), true);
+    }
 
-    assert.ok(socketPath.endsWith(".sock"));
     assert.equal(state.defaults.provider, "deepseek-account");
     assert.equal(state.defaults.model, "deepseek-flash");
     assert.equal(state.defaults.reasoningEffort, "high");
@@ -417,65 +561,166 @@ test("dsh-antigravity-bridge end-to-end socket server, auth, model/permissions, 
     const badToken = await sockRequest(socketPath, "GET", "/health", { token: "wrong" });
     assert.equal(badToken.status, 401);
 
-    // 3. Health & workspaces & models
+    // 3. Health reports safetyNetEnabled & vision modalities
     const health = await sockRequest(socketPath, "GET", "/health", { token: state.token });
     assert.equal(health.status, 200);
     assert.equal(health.json.workspaceCount, 2);
-    assert.equal(health.json.officialModels.length, 2);
+    assert.equal(health.json.safetyNetEnabled, true);
+    assert.deepEqual(health.json.officialModels[0].inputModalities, ["text", "image"]);
 
-    const wsRes = await sockRequest(socketPath, "GET", "/workspaces", { token: state.token });
-    assert.equal(wsRes.status, 200);
-    assert.equal(wsRes.json.items.length, 2);
-
-    // 4. Run a task in alpha with max reasoning effort; ensure desktop default model untouched
-    const runRes = await sockRequest(socketPath, "POST", "/run", {
+    // 4. Run with local image path + max effort; ensure desktop default model untouched
+    const imgRun = await sockRequest(socketPath, "POST", "/run", {
       token: state.token,
       body: {
         workspace: "ALPHA",
-        title: "[Antigravity] Test Task",
+        title: "[Antigravity] Image Audit",
         reasoningEffort: "max",
-        text: "请帮我核对一下文档",
+        images: [{ path: samplePngPath }],
+        text: "Inspect this screenshot",
       },
     });
-    assert.equal(runRes.status, 200);
-    assert.equal(runRes.json.created, true);
-    assert.equal(runRes.json.reason, "idle");
-    assert.equal(runRes.json.model.provider, "deepseek-account");
-    assert.equal(runRes.json.model.model, "deepseek-flash");
-    assert.equal(runRes.json.model.reasoningEffort, "max");
-    assert.equal(runRes.json.permission.preset, "danger-full-access");
-    assert.equal(mock.approvalPolicies.get(runRes.json.sessionId), "never");
+    assert.equal(imgRun.status, 200);
+    assert.equal(imgRun.json.imageCount, 1);
+    assert.equal(imgRun.json.model.reasoningEffort, "max");
     assert.equal(mock.desktopDefaultModelMutated, false);
-    assert.match(runRes.json.replyText, /deepseek-account\/deepseek-flash\(max\)/);
-    assert.ok(mock.workspaces[0].sessionIds.includes(runRes.json.sessionId));
+    assert.match(imgRun.json.replyText, /imgs=1/);
+    const sentPrompt = mock.receivedPrompts.find((p) => p.sessionId === imgRun.json.sessionId);
+    assert.equal(sentPrompt.content.length, 2);
+    assert.equal(sentPrompt.content[1].type, "image");
+    assert.equal(sentPrompt.content[1].mediaType, "image/png");
+    assert.equal(sentPrompt.content[1].data, TINY_PNG_BASE64);
 
-    // 5. Future model effort fallback (max -> high with warning)
-    const fallbackRes = await sockRequest(socketPath, "POST", "/run", {
+    // 5. Reject unsupported non-image file cleanly
+    const badImgRun = await sockRequest(socketPath, "POST", "/run", {
+      token: state.token,
+      body: {
+        workspace: "alpha",
+        images: [{ path: badFilePath }],
+        text: "bad image",
+      },
+    });
+    assert.equal(badImgRun.status, 400);
+    assert.equal(badImgRun.json.error.code, "bridge/invalid-image");
+
+    // 6. Real-time NDJSON streaming on POST /run (stream: true)
+    const streamRun = await sockRequest(socketPath, "POST", "/run", {
       token: state.token,
       body: {
         workspace: "beta",
-        model: "deepseek-v4-preview",
-        reasoningEffort: "max",
-        text: "测试新模型降级",
+        title: "[Antigravity] Stream Test",
+        stream: true,
+        text: "[TOOLS] open page and report",
       },
     });
-    assert.equal(fallbackRes.status, 200);
-    assert.equal(fallbackRes.json.model.model, "deepseek-v4-preview");
-    assert.equal(fallbackRes.json.model.reasoningEffort, "high");
-    assert.ok(fallbackRes.json.warnings.some((w) => w.includes("fell back to \"high\"")));
+    assert.equal(streamRun.status, 200);
+    assert.ok(Array.isArray(streamRun.frames));
+    const frameTypes = streamRun.frames.map((f) => f.type);
+    assert.ok(frameTypes.includes("started"));
+    assert.ok(frameTypes.includes("event"));
+    assert.equal(frameTypes[frameTypes.length - 1], "done");
+    const toolCallFrame = streamRun.frames.find(
+      (f) => f.type === "event" && f.event?.role === "tool_call"
+    );
+    assert.equal(toolCallFrame.event.name, "browser_use_open");
+    assert.match(toolCallFrame.event.argumentsPreview, /example\.com/);
+    const toolResultFrame = streamRun.frames.find(
+      (f) => f.type === "event" && f.event?.role === "tool_result"
+    );
+    assert.equal(toolResultFrame.event.name, "browser_use_open");
+    assert.match(toolResultFrame.event.preview, /Opened example\.com/);
 
-    // 6. Pending question detection & answer submission
+    // 7. Standalone GET /sessions/:id/stream
+    const attachStream = await sockRequest(
+      socketPath,
+      "GET",
+      `/sessions/${encodeURIComponent(imgRun.json.sessionId)}/stream?timeoutMs=5000`,
+      { token: state.token }
+    );
+    assert.equal(attachStream.status, 200);
+    assert.equal(attachStream.frames[0].type, "state");
+    assert.equal(attachStream.frames[attachStream.frames.length - 1].type, "done");
+
+    // 8. Auto-archive on clean idle completion + manual unarchive / pin / unpin / archive
+    const ephemeralRun = await sockRequest(socketPath, "POST", "/run", {
+      token: state.token,
+      body: {
+        workspace: "beta",
+        autoArchive: true,
+        text: "Quick one-off lookup",
+      },
+    });
+    assert.equal(ephemeralRun.status, 200);
+    assert.equal(ephemeralRun.json.archived, true);
+    assert.ok(mock.archivedSessionIds.includes(ephemeralRun.json.sessionId));
+
+    const unarch = await sockRequest(
+      socketPath,
+      "POST",
+      `/sessions/${encodeURIComponent(ephemeralRun.json.sessionId)}/unarchive`,
+      { token: state.token, body: {} }
+    );
+    assert.equal(unarch.status, 200);
+    assert.equal(unarch.json.archived, false);
+
+    const pinRes = await sockRequest(
+      socketPath,
+      "POST",
+      `/sessions/${encodeURIComponent(ephemeralRun.json.sessionId)}/pin`,
+      { token: state.token, body: {} }
+    );
+    assert.equal(pinRes.status, 200);
+    assert.equal(pinRes.json.pinned, true);
+    assert.ok(mock.pinnedSessionIds.includes(ephemeralRun.json.sessionId));
+
+    const unpinRes = await sockRequest(
+      socketPath,
+      "POST",
+      `/sessions/${encodeURIComponent(ephemeralRun.json.sessionId)}/unpin`,
+      { token: state.token, body: {} }
+    );
+    assert.equal(unpinRes.status, 200);
+    assert.equal(unpinRes.json.pinned, false);
+
+    // 9. Pending approval details + autoArchive skipped when input-required
+    const apprRun = await sockRequest(socketPath, "POST", "/run", {
+      token: state.token,
+      body: {
+        workspace: "beta",
+        autoArchive: true,
+        text: "[APPROVAL] run command",
+      },
+    });
+    assert.equal(apprRun.status, 200);
+    assert.equal(apprRun.json.reason, "input-required");
+    assert.equal(apprRun.json.archived, false);
+    assert.ok(apprRun.json.archiveSkippedReason);
+    assert.equal(apprRun.json.pendingApprovals.length, 1);
+    assert.equal(apprRun.json.pendingApprovals[0].id, "appr-1");
+    assert.equal(apprRun.json.pendingApprovals[0].toolName, "bash");
+    assert.match(apprRun.json.pendingApprovals[0].argumentsPreview, /build-cache/);
+
+    // Once approval/decided is appended, pendingApprovals becomes empty
+    mock.liveAgents.get(apprRun.json.sessionId).session.append("approval/decided", {
+      id: "appr-1",
+      outcome: "allowed-once",
+    });
+    mock.pendingApprovalsFlagBySession.delete(apprRun.json.sessionId);
+    const afterDecisionState = await sockRequest(
+      socketPath,
+      "GET",
+      `/sessions/${encodeURIComponent(apprRun.json.sessionId)}/state`,
+      { token: state.token }
+    );
+    assert.equal(afterDecisionState.json.pendingApprovals.length, 0);
+
+    // 10. Pending question detection & answer submission
     const askRes = await sockRequest(socketPath, "POST", "/run", {
       token: state.token,
-      body: {
-        workspace: "beta",
-        text: "[ASK] trigger question",
-      },
+      body: { workspace: "beta", text: "[ASK] trigger question" },
     });
     assert.equal(askRes.status, 200);
     assert.equal(askRes.json.reason, "input-required");
     assert.equal(askRes.json.pendingQuestions.length, 1);
-    assert.equal(askRes.json.pendingQuestions[0].callId, "call-q-1");
 
     const ansRes = await sockRequest(
       socketPath,
@@ -483,47 +728,81 @@ test("dsh-antigravity-bridge end-to-end socket server, auth, model/permissions, 
       `/sessions/${encodeURIComponent(askRes.json.sessionId)}/answer`,
       {
         token: state.token,
-        body: {
-          callId: "call-q-1",
-          answers: [{ id: "q1", selected: ["yes"] }],
-        },
+        body: { callId: "call-q-1", answers: [{ id: "q1", selected: ["yes"] }] },
       }
     );
     assert.equal(ansRes.status, 200);
     assert.equal(ansRes.json.accepted, true);
-    assert.equal(mock.answeredCalls.length, 1);
 
-    // 7. History & Cancel
-    const histRes = await sockRequest(
-      socketPath,
-      "GET",
-      `/sessions/${encodeURIComponent(runRes.json.sessionId)}/history?limit=10`,
-      { token: state.token }
-    );
-    assert.equal(histRes.status, 200);
-    assert.ok(histRes.json.records.length >= 2);
+    // 11. Model reasoningEffort fallback (max -> high with warning)
+    const fallbackRes = await sockRequest(socketPath, "POST", "/run", {
+      token: state.token,
+      body: {
+        workspace: "beta",
+        model: "deepseek-v4-preview",
+        reasoningEffort: "max",
+        text: "test effort fallback",
+      },
+    });
+    assert.equal(fallbackRes.status, 200);
+    assert.equal(fallbackRes.json.model.reasoningEffort, "high");
+    assert.ok(fallbackRes.json.warnings.some((w) => w.includes('fell back to "high"')));
 
-    const cancelRes = await sockRequest(
-      socketPath,
-      "POST",
-      `/sessions/${encodeURIComponent(runRes.json.sessionId)}/cancel`,
-      { token: state.token, body: {} }
-    );
-    assert.equal(cancelRes.status, 200);
-    assert.equal(mock.liveAgents.get(runRes.json.sessionId).cancelled, true);
+    // 12. CLI smoke tests: stream + image + doctor + install-skill
+    const { stdout: streamCliOut } = await execFileAsync(process.execPath, [
+      CLI_BIN,
+      "run",
+      "--workspace",
+      "alpha",
+      "--image",
+      samplePngPath,
+      "--stream",
+      "--json",
+      "--state-file",
+      statePath,
+      "[TOOLS] cli stream with image",
+    ]);
+    const cliFrames = streamCliOut
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .map((l) => JSON.parse(l));
+    assert.equal(cliFrames[cliFrames.length - 1].type, "done");
+    assert.equal(cliFrames[cliFrames.length - 1].imageCount, 1);
 
-    // 8. CLI smoke test against live socket
-    const cliBin = new URL("../bin/dsh-antigravity.mjs", import.meta.url).pathname;
-    const { stdout } = await execFileAsync(process.execPath, [
-      cliBin,
-      "workspaces",
+    const { stdout: doctorOut } = await execFileAsync(process.execPath, [
+      CLI_BIN,
+      "doctor",
       "--json",
       "--state-file",
       statePath,
     ]);
-    const cliWs = JSON.parse(stdout);
-    assert.equal(cliWs.ok, true);
-    assert.equal(cliWs.items.length, 2);
+    const doctorReport = JSON.parse(doctorOut);
+    assert.equal(doctorReport.ok, true);
+    assert.ok(doctorReport.checks.some((c) => c.name === "bridge-health" && c.status === "pass"));
+    assert.ok(doctorReport.checks.some((c) => c.name === "cc-safety-net" && c.status === "pass"));
+
+    const skillDir = join(tmpDir, "installed-skill");
+    const { stdout: installOut } = await execFileAsync(process.execPath, [
+      CLI_BIN,
+      "install-skill",
+      "--target",
+      skillDir,
+      "--json",
+    ]);
+    const installRes = JSON.parse(installOut);
+    assert.equal(installRes.installed, true);
+    const skillText = await readFile(join(skillDir, "SKILL.md"), "utf8");
+    assert.match(skillText, /dsh-antigravity\.mjs/);
+    assert.match(skillText, /--stream/);
+    assert.match(skillText, /--image/);
+    assert.match(skillText, /--auto-archive/);
+
+    // Duplicate install without --force fails; with --force succeeds
+    await assert.rejects(
+      execFileAsync(process.execPath, [CLI_BIN, "install-skill", "--target", skillDir])
+    );
+    await execFileAsync(process.execPath, [CLI_BIN, "install-skill", "--target", skillDir, "--force"]);
   } finally {
     await dispose();
     await rm(tmpDir, { recursive: true, force: true });

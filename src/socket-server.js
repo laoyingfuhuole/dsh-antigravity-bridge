@@ -3,9 +3,9 @@ import { chmod, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { BridgeHttpError } from "./bridge-service.js";
-import { resolveBridgePaths } from "./paths.js";
+import { isNamedPipePath, resolveBridgePaths } from "./paths.js";
 
-const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_BODY_BYTES = 25 * 1024 * 1024;
 
 function safeTokenMatch(provided, expected) {
   if (typeof provided !== "string" || typeof expected !== "string") return false;
@@ -26,13 +26,38 @@ function sendJson(res, status, payload) {
   res.end(body);
 }
 
+function beginNdjsonStream(res) {
+  if (!res.headersSent && !res.destroyed) {
+    res.writeHead(200, {
+      "content-type": "application/x-ndjson; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+    });
+  }
+  return {
+    write(frame) {
+      if (res.writableEnded || res.destroyed) return;
+      res.write(`${JSON.stringify(frame)}\n`);
+    },
+    end() {
+      if (!res.writableEnded && !res.destroyed) {
+        res.end();
+      }
+    },
+  };
+}
+
 async function readJsonBody(req) {
   const chunks = [];
   let total = 0;
   for await (const chunk of req) {
     total += chunk.length;
     if (total > MAX_BODY_BYTES) {
-      throw new BridgeHttpError(413, "bridge/payload-too-large", "Request body exceeds 2 MiB limit");
+      throw new BridgeHttpError(
+        413,
+        "bridge/payload-too-large",
+        "Request body exceeds 25 MiB limit"
+      );
     }
     chunks.push(chunk);
   }
@@ -74,9 +99,11 @@ function mapErrorToHttp(error) {
   const code = typeof error?.code === "string" ? error.code : "bridge/internal";
   let status = 500;
   if (code.includes("not-found")) status = 404;
-  else if (code.includes("bad-request") || code.includes("invalid")) status = 400;
-  else if (code.includes("busy") || code.includes("conflict")) status = 409;
-  else if (code.includes("timeout")) status = 408;
+  else if (code.includes("bad-request") || code.includes("invalid") || code.includes("UNSUPPORTED")) {
+    status = 400;
+  } else if (code.includes("busy") || code.includes("conflict") || code.includes("active")) {
+    status = 409;
+  } else if (code.includes("timeout")) status = 408;
   else if (code.includes("cancelled") || error?.name === "AbortError") status = 499;
 
   return {
@@ -124,11 +151,18 @@ export async function startBridgeSocketServer(service, options = {}) {
   const instanceId = randomUUID();
   const instanceTag = instanceId.slice(0, 6);
   const paths = resolveBridgePaths({ ...options, instanceTag });
+  const namedPipe = isNamedPipePath(paths.socketPath);
+
+  service.transport = paths.transport;
 
   await mkdir(paths.runtimeDir, { recursive: true, mode: 0o700 });
-  await chmod(paths.runtimeDir, 0o700).catch(() => {});
-  await cleanupDeadSockets(paths.runtimeDir, `b-${process.pid}-${instanceTag}.sock`);
-  await rm(paths.socketPath, { force: true }).catch(() => {});
+  if (process.platform !== "win32") {
+    await chmod(paths.runtimeDir, 0o700).catch(() => {});
+  }
+  if (!namedPipe) {
+    await cleanupDeadSockets(paths.runtimeDir, `b-${process.pid}-${instanceTag}.sock`);
+    await rm(paths.socketPath, { force: true }).catch(() => {});
+  }
 
   const server = createServer(async (req, res) => {
     const authHeader = req.headers.authorization ?? "";
@@ -149,10 +183,13 @@ export async function startBridgeSocketServer(service, options = {}) {
     };
     res.on("close", onClose);
 
+    let ndjsonStream = null;
+
     try {
       const url = new URL(req.url ?? "/", "http://dsh-antigravity-bridge.local");
       const method = (req.method ?? "GET").toUpperCase();
       const pathname = url.pathname.replace(/\/+$/, "") || "/";
+      const acceptsNdjson = String(req.headers.accept ?? "").includes("application/x-ndjson");
 
       if (method === "GET" && pathname === "/health") {
         sendJson(res, 200, await service.health());
@@ -195,6 +232,21 @@ export async function startBridgeSocketServer(service, options = {}) {
 
       if (method === "POST" && pathname === "/run") {
         const body = await readJsonBody(req);
+        const wantsStream = body.stream === true || acceptsNdjson;
+        if (wantsStream) {
+          ndjsonStream = beginNdjsonStream(res);
+          const result = await service.runTask(
+            {
+              ...body,
+              wait: true,
+              onEvent: (frame) => ndjsonStream.write(frame),
+            },
+            abortController.signal
+          );
+          ndjsonStream.write({ type: "done", ok: true, ...result });
+          ndjsonStream.end();
+          return;
+        }
         sendJson(res, 200, { ok: true, ...(await service.runTask(body, abortController.signal)) });
         return;
       }
@@ -209,6 +261,21 @@ export async function startBridgeSocketServer(service, options = {}) {
             ok: true,
             ...(await service.getSessionState(sessionId, abortController.signal)),
           });
+          return;
+        }
+
+        if (method === "GET" && action === "stream") {
+          const afterSeq = parseIntQuery(url.searchParams.get("afterSeq"));
+          const timeoutMs = parseIntQuery(url.searchParams.get("timeoutMs"));
+          const maxMessages = parseIntQuery(url.searchParams.get("maxMessages"));
+          ndjsonStream = beginNdjsonStream(res);
+          await service.streamSession(
+            sessionId,
+            { afterSeq, timeoutMs, maxMessages },
+            (frame) => ndjsonStream.write(frame),
+            abortController.signal
+          );
+          ndjsonStream.end();
           return;
         }
 
@@ -229,6 +296,22 @@ export async function startBridgeSocketServer(service, options = {}) {
 
         if (method === "POST" && action === "prompt") {
           const body = await readJsonBody(req);
+          const wantsStream = body.stream === true || acceptsNdjson;
+          if (wantsStream) {
+            ndjsonStream = beginNdjsonStream(res);
+            const result = await service.promptSession(
+              sessionId,
+              {
+                ...body,
+                wait: true,
+                onEvent: (frame) => ndjsonStream.write(frame),
+              },
+              abortController.signal
+            );
+            ndjsonStream.write({ type: "done", ok: true, ...result });
+            ndjsonStream.end();
+            return;
+          }
           sendJson(res, 200, {
             ok: true,
             ...(await service.promptSession(sessionId, body, abortController.signal)),
@@ -256,6 +339,32 @@ export async function startBridgeSocketServer(service, options = {}) {
           return;
         }
 
+        if (method === "POST" && action === "archive") {
+          const body = await readJsonBody(req);
+          sendJson(res, 200, {
+            ok: true,
+            ...(await service.archiveSession(sessionId, {
+              stopActivity: body.stopActivity === true,
+            })),
+          });
+          return;
+        }
+
+        if (method === "POST" && action === "unarchive") {
+          sendJson(res, 200, { ok: true, ...(await service.unarchiveSession(sessionId)) });
+          return;
+        }
+
+        if (method === "POST" && action === "pin") {
+          sendJson(res, 200, { ok: true, ...(await service.pinSession(sessionId)) });
+          return;
+        }
+
+        if (method === "POST" && action === "unpin") {
+          sendJson(res, 200, { ok: true, ...(await service.unpinSession(sessionId)) });
+          return;
+        }
+
         if (method === "POST" && action === "answer") {
           const body = await readJsonBody(req);
           sendJson(res, 200, { ok: true, ...(await service.answerQuestion(sessionId, body)) });
@@ -269,7 +378,16 @@ export async function startBridgeSocketServer(service, options = {}) {
       });
     } catch (error) {
       const mapped = mapErrorToHttp(error);
-      sendJson(res, mapped.status, mapped.body);
+      if (ndjsonStream || res.headersSent) {
+        if (ndjsonStream) {
+          ndjsonStream.write({ type: "error", ...mapped.body });
+          ndjsonStream.end();
+        } else if (!res.writableEnded && !res.destroyed) {
+          res.end();
+        }
+      } else {
+        sendJson(res, mapped.status, mapped.body);
+      }
     } finally {
       res.off("close", onClose);
     }
@@ -289,13 +407,17 @@ export async function startBridgeSocketServer(service, options = {}) {
     server.listen(paths.socketPath);
   });
 
-  await chmod(paths.socketPath, 0o600);
+  if (!namedPipe && process.platform !== "win32") {
+    await chmod(paths.socketPath, 0o600);
+  }
 
   const statePayload = {
-    version: 1,
+    version: 2,
     instanceId,
     pluginVersion: service.pluginVersion,
     pid: process.pid,
+    platform: process.platform,
+    transport: paths.transport,
     startedAt: service.startedAt,
     socketPath: paths.socketPath,
     token,
@@ -304,7 +426,9 @@ export async function startBridgeSocketServer(service, options = {}) {
 
   const tmpStatePath = `${paths.statePath}.${process.pid}.${instanceId}.tmp`;
   await writeFile(tmpStatePath, `${JSON.stringify(statePayload, null, 2)}\n`, { mode: 0o600 });
-  await chmod(tmpStatePath, 0o600);
+  if (process.platform !== "win32") {
+    await chmod(tmpStatePath, 0o600).catch(() => {});
+  }
   await rename(tmpStatePath, paths.statePath);
 
   let closed = false;
@@ -319,9 +443,11 @@ export async function startBridgeSocketServer(service, options = {}) {
       }
     });
 
-    // Always remove our own instance socket, but only unlink state.json if we
-    // still own it (prevents clobbering an overlapping HMR successor).
-    await rm(paths.socketPath, { force: true }).catch(() => {});
+    // Always remove our own instance socket on POSIX, but only unlink state.json
+    // if we still own it (prevents clobbering an overlapping HMR successor).
+    if (!namedPipe) {
+      await rm(paths.socketPath, { force: true }).catch(() => {});
+    }
 
     let stillOwner = true;
     try {
@@ -341,6 +467,7 @@ export async function startBridgeSocketServer(service, options = {}) {
   return {
     instanceId,
     socketPath: paths.socketPath,
+    transport: paths.transport,
     statePath: paths.statePath,
     token,
     server,

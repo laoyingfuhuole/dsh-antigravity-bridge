@@ -1,6 +1,6 @@
 /**
- * Helpers for formatting DSH workspace, session, message, and projection data
- * into compact, predictable JSON structures for callers and CLI output.
+ * Helpers for formatting DSH workspace, session, message, approval, and
+ * projection data into compact, predictable JSON structures for callers and CLI.
  */
 
 export function serializeWorkspace(workspace) {
@@ -29,6 +29,15 @@ export function extractTextFromContent(content) {
     }
   }
   return parts.join("\n").trim();
+}
+
+export function countImagesInContent(content) {
+  if (!Array.isArray(content)) return 0;
+  let count = 0;
+  for (const item of content) {
+    if (item && typeof item === "object" && item.type === "image") count++;
+  }
+  return count;
 }
 
 export function extractReasoningFromContent(content) {
@@ -60,6 +69,23 @@ export function extractToolCallsFromContent(content) {
   return tools;
 }
 
+function previewArguments(args) {
+  if (args === undefined || args === null) return null;
+  let text;
+  if (typeof args === "string") {
+    text = args;
+  } else {
+    try {
+      text = JSON.stringify(args);
+    } catch {
+      text = String(args);
+    }
+  }
+  const compact = text.replace(/\s+/g, " ").trim();
+  if (compact.length === 0) return null;
+  return compact.length > 300 ? `${compact.slice(0, 300)}...` : compact;
+}
+
 export function formatEventRecord(record) {
   const event = record?.event ?? record;
   if (!event || typeof event !== "object") return null;
@@ -88,35 +114,63 @@ export function formatEventRecord(record) {
 
   if (event.type === "user/message") {
     const content = event.data?.content ?? event.data?.message?.content ?? [];
+    const imageCount = countImagesInContent(content);
     return {
       ...base,
       role: "user",
       sourceKind: event.data?.source?.kind ?? null,
       text: extractTextFromContent(content),
+      ...(imageCount > 0 ? { imageCount } : {}),
     };
   }
 
   if (event.type === "tool/call") {
+    const argumentsPreview = previewArguments(
+      event.data?.arguments ?? event.data?.args ?? event.data?.input
+    );
     return {
       ...base,
       role: "tool_call",
       callId: event.data?.callId ?? event.data?.id ?? null,
       name: event.data?.name ?? event.data?.toolName ?? null,
+      ...(argumentsPreview ? { argumentsPreview } : {}),
     };
   }
 
   if (event.type === "tool/result") {
+    const msg = event.data?.message;
+    const rawContent = msg?.content ?? event.data?.content ?? event.data?.result;
     const rawResult =
-      typeof event.data?.content === "string"
-        ? event.data.content
-        : extractTextFromContent(event.data?.content ?? event.data?.result);
+      typeof rawContent === "string" ? rawContent : extractTextFromContent(rawContent);
+    const callId =
+      msg?.toolCallId ?? msg?.source?.callId ?? event.data?.toolCallId ?? event.data?.callId ?? event.data?.id ?? null;
     return {
       ...base,
       role: "tool_result",
-      callId: event.data?.callId ?? event.data?.id ?? null,
-      name: event.data?.name ?? event.data?.toolName ?? null,
-      isError: Boolean(event.data?.isError ?? event.data?.error),
+      callId,
+      name: msg?.toolName ?? msg?.name ?? event.data?.name ?? event.data?.toolName ?? null,
+      isError: Boolean(msg?.isError ?? event.data?.isError ?? event.data?.error),
       preview: rawResult.slice(0, 400),
+    };
+  }
+
+  if (event.type === "approval/asked") {
+    return {
+      ...base,
+      role: "approval_asked",
+      approvalId: event.data?.id ?? null,
+      toolName: event.data?.toolName ?? null,
+      callId: event.data?.callId ?? null,
+      reason: event.data?.reason ?? null,
+    };
+  }
+
+  if (event.type === "approval/decided") {
+    return {
+      ...base,
+      role: "approval_decided",
+      approvalId: event.data?.id ?? null,
+      outcome: event.data?.outcome ?? null,
     };
   }
 
@@ -127,9 +181,17 @@ export function formatEventRecord(record) {
     };
   }
 
+  if (event.type === "turn/start") {
+    return {
+      ...base,
+      turn: event.data?.turn ?? null,
+    };
+  }
+
   if (event.type === "turn/end") {
     return {
       ...base,
+      turn: event.data?.turn ?? null,
       reason: event.data?.reason ?? null,
       error: event.data?.error ?? null,
     };
@@ -164,4 +226,50 @@ export function extractPendingQuestions(projections) {
   const uq = values.userQuestions ?? values.user_questions ?? null;
   if (!uq || !Array.isArray(uq.active)) return [];
   return uq.active;
+}
+
+/**
+ * Reconstructs currently unsettled approval requests from durable session events
+ * (`approval/asked` without a matching `approval/decided`), enriched with tool
+ * argument previews from matching `tool/call` events when available.
+ */
+export function extractPendingApprovals(records = []) {
+  const toolCallsById = new Map();
+  const pendingById = new Map();
+
+  for (const record of records) {
+    const event = record?.event ?? record;
+    if (!event || typeof event !== "object") continue;
+
+    if (event.type === "tool/call") {
+      const callId = event.data?.callId ?? event.data?.id;
+      if (callId) {
+        toolCallsById.set(String(callId), {
+          name: event.data?.name ?? event.data?.toolName ?? null,
+          argumentsPreview: previewArguments(
+            event.data?.arguments ?? event.data?.args ?? event.data?.input
+          ),
+        });
+      }
+    } else if (event.type === "approval/asked") {
+      const id = event.data?.id ? String(event.data.id) : null;
+      if (!id) continue;
+      const callId = event.data?.callId ? String(event.data.callId) : null;
+      const toolInfo = callId ? toolCallsById.get(callId) : null;
+      pendingById.set(id, {
+        id,
+        seq: event.seq ?? null,
+        time: event.time ?? null,
+        toolName: event.data?.toolName ?? toolInfo?.name ?? null,
+        callId,
+        reason: event.data?.reason ?? null,
+        argumentsPreview: toolInfo?.argumentsPreview ?? null,
+      });
+    } else if (event.type === "approval/decided") {
+      const id = event.data?.id ? String(event.data.id) : null;
+      if (id) pendingById.delete(id);
+    }
+  }
+
+  return [...pendingById.values()];
 }

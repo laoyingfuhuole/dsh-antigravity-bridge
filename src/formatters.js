@@ -3,17 +3,75 @@
  * projection data into compact, predictable JSON structures for callers and CLI.
  */
 
-export function serializeWorkspace(workspace) {
+export function resolveWorkspacePath(workspace, workspaceRegistry = undefined) {
+  if (!workspace || typeof workspace !== "object") return null;
+  if (typeof workspace.path === "string" && workspace.path.length > 0) {
+    return workspace.path;
+  }
+
+  const envId = workspace.defaultEnvironmentId;
+  const environments = workspaceRegistry?.environments;
+  if (envId && environments) {
+    if (typeof environments.mainDirectory === "function") {
+      try {
+        const mainDir = environments.mainDirectory(envId);
+        if (typeof mainDir === "string" && mainDir.length > 0) return mainDir;
+      } catch {
+        // Fall through to environment snapshot inspection.
+      }
+    }
+    if (typeof environments.get === "function") {
+      try {
+        const env = environments.get(envId);
+        const dirResource = Array.isArray(env?.resources)
+          ? env.resources.find((r) => r?.kind === "dir" && typeof r.path === "string")
+          : null;
+        if (dirResource?.path) return dirResource.path;
+      } catch {
+        // Ignore unavailable environment store.
+      }
+    }
+  }
+
+  return null;
+}
+
+export function serializeWorkspace(workspace, workspaceRegistry = undefined) {
   const sessionIds = Array.isArray(workspace.sessionIds) ? [...workspace.sessionIds] : [];
+  const path = resolveWorkspacePath(workspace, workspaceRegistry);
   return {
     workspaceId: String(workspace.id),
     title: workspace.title,
-    path: workspace.path,
+    path,
+    ...(workspace.defaultEnvironmentId
+      ? { defaultEnvironmentId: String(workspace.defaultEnvironmentId) }
+      : {}),
     sessionCount: sessionIds.length,
     sessionIds,
     createdAt: workspace.createdAt ?? null,
     updatedAt: workspace.updatedAt ?? null,
   };
+}
+
+export function extractSessionTitle(item, projections = null) {
+  if (typeof item?.title === "string" && item.title.length > 0) {
+    return item.title;
+  }
+  const itemValues = item?.projections?.values;
+  if (typeof itemValues?.title === "string" && itemValues.title.length > 0) {
+    return itemValues.title;
+  }
+  if (typeof itemValues?.sessionTitle?.title === "string" && itemValues.sessionTitle.title.length > 0) {
+    return itemValues.sessionTitle.title;
+  }
+  const projValues = projections?.values;
+  if (typeof projValues?.title === "string" && projValues.title.length > 0) {
+    return projValues.title;
+  }
+  if (typeof projValues?.sessionTitle?.title === "string" && projValues.sessionTitle.title.length > 0) {
+    return projValues.sessionTitle.title;
+  }
+  return null;
 }
 
 export function extractTextFromContent(content) {

@@ -455,7 +455,7 @@ function printHuman(command, data) {
     case "workspaces": {
       for (const ws of data.items ?? []) {
         console.log(`- ${ws.title}  [${ws.sessionCount} sessions]  id=${ws.workspaceId}`);
-        console.log(`  path: ${ws.path}`);
+        console.log(`  path: ${ws.path ?? "(unknown)"}`);
       }
       return;
     }

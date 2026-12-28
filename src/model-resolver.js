@@ -85,7 +85,8 @@ export async function listAvailableModels(llm, options = {}) {
                 description: e.description ?? null,
               }))
             : null,
-          defaultReasoningEffort: info?.reasoning?.default ?? null,
+          defaultReasoningEffort:
+            info?.reasoning?.defaultEffort ?? info?.reasoning?.default ?? null,
         });
       }
     } catch (error) {
@@ -147,15 +148,17 @@ export async function resolveOfficialModelSelection(llm, requested = {}, default
       let warning = null;
 
       const supportedEfforts = info?.reasoning?.efforts?.map((e) => e.id) ?? null;
+      const declaredDefaultEffort =
+        info?.reasoning?.defaultEffort ?? info?.reasoning?.default ?? null;
       if (supportedEfforts && supportedEfforts.length > 0) {
         if (reasoningEffort && !supportedEfforts.includes(reasoningEffort)) {
           // Graceful fallback: if caller asked for "max" and model supports "high", use "high".
           if (reasoningEffort === "max" && supportedEfforts.includes("high")) {
             warning = `Model "${targetModel}" does not declare reasoning effort "max" (supported: ${supportedEfforts.join(", ")}); fell back to "high".`;
             reasoningEffort = "high";
-          } else if (info.reasoning?.default && supportedEfforts.includes(info.reasoning.default)) {
-            warning = `Model "${targetModel}" does not declare reasoning effort "${reasoningEffort}" (supported: ${supportedEfforts.join(", ")}); fell back to "${info.reasoning.default}".`;
-            reasoningEffort = info.reasoning.default;
+          } else if (declaredDefaultEffort && supportedEfforts.includes(declaredDefaultEffort)) {
+            warning = `Model "${targetModel}" does not declare reasoning effort "${reasoningEffort}" (supported: ${supportedEfforts.join(", ")}); fell back to "${declaredDefaultEffort}".`;
+            reasoningEffort = declaredDefaultEffort;
           } else {
             warning = `Model "${targetModel}" does not declare reasoning effort "${reasoningEffort}" (supported: ${supportedEfforts.join(", ")}); fell back to "${supportedEfforts[supportedEfforts.length - 1]}".`;
             reasoningEffort = supportedEfforts[supportedEfforts.length - 1];

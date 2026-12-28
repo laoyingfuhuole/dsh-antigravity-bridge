@@ -828,3 +828,328 @@ test("HMR overlap safety: disposing older instance does not remove newer instanc
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("DSH 0.4.x contract: Workspace environments, public SessionController, title projection, defaultEffort, and setPreset", async () => {
+  const tmpDir = await mkdtemp(join(tmpdir(), "dsh-ag-bridge-v04-"));
+  const runtimeDir = join(tmpDir, "runtime");
+
+  const envMap = new Map([
+    [
+      "env-gamma",
+      {
+        id: "env-gamma",
+        resources: [{ kind: "dir", path: "/tmp/mock-ws/gamma" }],
+      },
+    ],
+  ]);
+
+  // Note: DSH 0.4+ WorkspaceEntity has NO .path property — only defaultEnvironmentId.
+  const workspaces = [
+    {
+      id: "ws-gamma",
+      defaultEnvironmentId: "env-gamma",
+      title: "gamma",
+      sessionIds: ["session-v04-1"],
+      createdAt: "2026-12-20T00:00:00.000Z",
+      updatedAt: "2026-12-28T00:00:00.000Z",
+      async attachSession(sid) {
+        if (!this.sessionIds.includes(sid)) this.sessionIds.push(sid);
+      },
+    },
+  ];
+
+  const liveAgents = new Map();
+  const sessionEvents = new Map();
+  const sessionTitles = new Map([["session-v04-1", "Existing v0.4 Title"]]);
+  const sessionPresets = new Map();
+  let nextId = 1;
+
+  // DSH 0.4+ PermissionPresetService public API (setPreset only; no legacy set or private apply needed)
+  const permissionPresetsService = {
+    names: ["read-only", "workspace-write", "danger-full-access"],
+    current(session) {
+      return sessionPresets.get(session.id) ?? "workspace-write";
+    },
+    setPreset({ sessionId, preset }) {
+      sessionPresets.set(sessionId, preset);
+      return { currentValue: preset };
+    },
+  };
+
+  function makeAgent(sessionId, cwd) {
+    const events = sessionEvents.get(sessionId) ?? [];
+    sessionEvents.set(sessionId, events);
+    let selectedModel = { provider: "deepseek-account", model: "deepseek-flash", reasoningEffort: "high" };
+    const session = {
+      id: sessionId,
+      header: { id: sessionId, cwd },
+      get seq() {
+        return events.length;
+      },
+      append(type, data) {
+        const ev = { seq: events.length, type, time: Date.now(), data };
+        events.push(ev);
+        return ev;
+      },
+    };
+    const agent = {
+      id: sessionId,
+      status: "idle",
+      session,
+      ctx: {
+        get(key) {
+          if (key === "permissionPresets") return permissionPresetsService;
+          return undefined;
+        },
+      },
+      model: {
+        current() {
+          return { ...selectedModel };
+        },
+        select(sel) {
+          selectedModel = { ...sel };
+          session.append("model/selection", sel);
+        },
+      },
+    };
+    liveAgents.set(sessionId, agent);
+    return agent;
+  }
+
+  makeAgent("session-v04-1", "/tmp/mock-ws/gamma");
+
+  const ctx = {
+    effect(fn) {
+      return fn();
+    },
+    get(key) {
+      if (key === "logger") return { info() {}, warn() {}, error() {} };
+      return undefined;
+    },
+    workspaceRegistry: {
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+      environments: {
+        get(id) {
+          return envMap.get(id);
+        },
+        mainDirectory(id) {
+          const env = envMap.get(id);
+          if (!env) throw new Error(`unknown env ${id}`);
+          return env.resources[0].path;
+        },
+      },
+      list() {
+        return workspaces;
+      },
+      get(id) {
+        return workspaces.find((w) => w.id === id);
+      },
+      async resolveByPath(p) {
+        if (p.includes("nonexistent")) {
+          const err = new Error(`ENOENT: ${p}`);
+          err.code = "ENOENT";
+          throw err;
+        }
+        return workspaces.find((w) => envMap.get(w.defaultEnvironmentId)?.resources[0]?.path === p);
+      },
+      resolveBySession(sid) {
+        return workspaces.find((w) => w.sessionIds.includes(sid));
+      },
+    },
+    agents: {
+      get(id) {
+        return liveAgents.get(id);
+      },
+      list() {
+        return [...liveAgents.values()];
+      },
+    },
+    sessions: {
+      get(id) {
+        return liveAgents.get(id)?.session;
+      },
+    },
+    llm: {
+      listProviders() {
+        return [{ id: "deepseek-account", name: "DeepSeek Account" }];
+      },
+      async listModels(provider) {
+        if (provider !== "deepseek-account") throw new Error("unknown provider");
+        return [
+          {
+            provider: "deepseek-account",
+            id: "deepseek-flash",
+            name: "DeepSeek-V4.1-Flash",
+            inputModalities: ["text", "image"],
+          },
+        ];
+      },
+      async resolveModelInfo(provider, model) {
+        return {
+          provider,
+          id: model,
+          name: "DeepSeek-V4.1-Flash",
+          inputModalities: ["text", "image"],
+          context: { contextWindow: 1_048_576 },
+          reasoning: {
+            // DSH 0.4+ uses defaultEffort (NOT default)
+            defaultEffort: "medium",
+            efforts: [
+              { id: "low", name: "Low" },
+              { id: "medium", name: "Medium" },
+            ],
+          },
+        };
+      },
+      async resolveCallConfig(cfg) {
+        return cfg;
+      },
+    },
+    // DSH 0.4+ public SessionController methods ONLY (no private commands/stateController/historyController/listState)
+    sessionController: {
+      async resolveAgent(sessionId) {
+        const agent = liveAgents.get(sessionId);
+        return agent ? { agent } : { error: { code: "session/not-found", message: "not found" } };
+      },
+      async list() {
+        return {
+          items: [...liveAgents.values()].map((a) => ({
+            sessionId: a.id,
+            agentAvailable: true,
+            running: false,
+            blank: false,
+            updatedAt: Date.now(),
+            cwd: a.session.header.cwd,
+            projections: {
+              kind: "sequenced",
+              asOfSeq: a.session.seq - 1,
+              values: {
+                title: sessionTitles.get(a.id) ?? null,
+              },
+            },
+          })),
+        };
+      },
+      async create({ workspaceId }) {
+        const ws = workspaces.find((w) => w.id === workspaceId);
+        const sid = `session-v04-new-${nextId++}`;
+        makeAgent(sid, envMap.get(ws.defaultEnvironmentId).resources[0].path);
+        await ws.attachSession(sid);
+        return { sessionId: sid, agentPreset: "standard" };
+      },
+      async rename({ sessionId, title }) {
+        sessionTitles.set(sessionId, title);
+        return { title, seq: 1 };
+      },
+      async prompt(req) {
+        const agent = liveAgents.get(req.sessionId);
+        const text = req.content.find((p) => p.type === "text")?.text ?? "";
+        agent.session.append("user/message", { source: { kind: "user", rpcId: req.requestId }, content: req.content });
+        const cur = agent.model.current();
+        agent.session.append("assistant/message", {
+          content: [{ type: "text", text: `v04-ok effort=${cur.reasoningEffort}: ${text}` }],
+        });
+        return { accepted: true };
+      },
+      cancel() {
+        return { accepted: true };
+      },
+      async state({ sessionId }) {
+        const events = sessionEvents.get(sessionId) ?? [];
+        return { cursor: events.length - 1, active: true, running: false, queue: [], pendingInput: [] };
+      },
+      async wait({ sessionId, afterSeq }) {
+        const events = sessionEvents.get(sessionId) ?? [];
+        const records = [];
+        for (let i = events.length - 1; i > afterSeq; i--) {
+          if (events[i].type === "assistant/message") records.push({ type: "event", event: events[i] });
+        }
+        return {
+          reason: "idle",
+          state: { cursor: events.length - 1, active: true, running: false, queue: [], pendingInput: [] },
+          output: { records, truncated: false },
+        };
+      },
+      async events({ address }) {
+        const events = sessionEvents.get(address.sessionId) ?? [];
+        return { cursor: events.length - 1, hasMore: false, records: events.map((event) => ({ type: "event", event })) };
+      },
+      async projections({ sessionId }) {
+        return {
+          kind: "sequenced",
+          asOfSeq: (sessionEvents.get(sessionId)?.length ?? 1) - 1,
+          values: {
+            title: sessionTitles.get(sessionId) ?? null,
+            userQuestions: { active: [], settled: [] },
+          },
+        };
+      },
+    },
+  };
+
+  const dispose = await apply(ctx, { runtimeDir });
+  try {
+    const state = JSON.parse(await readFile(join(runtimeDir, "state.json"), "utf8"));
+    const tok = state.token;
+
+    // 1. Workspaces resolve path via environments.mainDirectory()
+    const wsRes = await sockRequest(state.socketPath, "GET", "/workspaces", { token: tok });
+    assert.equal(wsRes.status, 200);
+    assert.equal(wsRes.json.items[0].path, "/tmp/mock-ws/gamma");
+    assert.equal(wsRes.json.items[0].defaultEnvironmentId, "env-gamma");
+
+    // 2. Non-existent workspace path returns clean 404 with resolved paths (not ENOENT crash / undefined)
+    const missingWs = await sockRequest(state.socketPath, "POST", "/sessions", {
+      token: tok,
+      body: { workspace: "/tmp/mock-ws/nonexistent-dir" },
+    });
+    assert.equal(missingWs.status, 404);
+    assert.match(missingWs.json.error.message, /\/tmp\/mock-ws\/gamma/);
+    assert.doesNotMatch(missingWs.json.error.message, /undefined/);
+
+    // 3. Models expose defaultReasoningEffort from reasoning.defaultEffort
+    const modelsRes = await sockRequest(state.socketPath, "GET", "/models", { token: tok });
+    assert.equal(modelsRes.status, 200);
+    assert.equal(modelsRes.json.models[0].defaultReasoningEffort, "medium");
+
+    // 4. Sessions list extracts title from projections.values.title
+    const sessRes = await sockRequest(state.socketPath, "GET", "/sessions?workspace=gamma", { token: tok });
+    assert.equal(sessRes.status, 200);
+    assert.equal(sessRes.json.items[0].title, "Existing v0.4 Title");
+    assert.equal(sessRes.json.workspace.path, "/tmp/mock-ws/gamma");
+
+    // 5. Run task using path lookup, public SessionController, setPreset, and defaultEffort fallback (high -> medium)
+    const runRes = await sockRequest(state.socketPath, "POST", "/run", {
+      token: tok,
+      body: {
+        workspace: "/tmp/mock-ws/gamma",
+        title: "[Antigravity] v0.4 Smoke",
+        reasoningEffort: "high",
+        text: "ping v0.4",
+      },
+    });
+    assert.equal(runRes.status, 200);
+    assert.equal(runRes.json.workspace.path, "/tmp/mock-ws/gamma");
+    assert.equal(runRes.json.model.reasoningEffort, "medium");
+    assert.equal(runRes.json.permission.applied, true);
+    assert.equal(runRes.json.permission.preset, "danger-full-access");
+    assert.equal(sessionPresets.get(runRes.json.sessionId), "danger-full-access");
+    assert.match(runRes.json.replyText, /v04-ok effort=medium: ping v0\.4/);
+    assert.ok(runRes.json.warnings.some((w) => w.includes('fell back to "medium"')));
+
+    // 6. Session state reads title from projections.values.title & workspace path via resolveBySession
+    const stRes = await sockRequest(
+      state.socketPath,
+      "GET",
+      `/sessions/${encodeURIComponent(runRes.json.sessionId)}/state`,
+      { token: tok }
+    );
+    assert.equal(stRes.status, 200);
+    assert.equal(stRes.json.title, "[Antigravity] v0.4 Smoke");
+    assert.equal(stRes.json.workspace.path, "/tmp/mock-ws/gamma");
+  } finally {
+    await dispose();
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -50,17 +50,31 @@ export function applySessionPermissionPreset(rootCtx, agent, presetName = DEFAUL
     };
   }
 
-  if (typeof permissionPresets.apply === "function" && approval && typeof approval.setPolicy === "function") {
-    permissionPresets.apply(agent.session, presetName, (policy) => {
-      approval.setPolicy(agent, policy);
-    });
-  } else if (typeof permissionPresets.set === "function") {
-    permissionPresets.set(agent.session, presetName);
-  } else {
+  try {
+    if (typeof permissionPresets.apply === "function" && approval && typeof approval.setPolicy === "function") {
+      permissionPresets.apply(agent.session, presetName, (policy) => {
+        approval.setPolicy(agent, policy);
+      });
+    } else if (typeof permissionPresets.setPreset === "function") {
+      permissionPresets.setPreset({
+        sessionId: agent.id ?? agent.session?.id,
+        preset: presetName,
+      });
+    } else if (typeof permissionPresets.set === "function") {
+      permissionPresets.set(agent.session, presetName);
+    } else {
+      return {
+        applied: false,
+        requested: presetName,
+        reason: "permissionPresets exposes none of apply(), setPreset(), or set()",
+      };
+    }
+  } catch (error) {
     return {
       applied: false,
       requested: presetName,
-      reason: "permissionPresets exposes neither apply() nor set()",
+      available,
+      reason: error instanceof Error ? error.message : String(error),
     };
   }
 

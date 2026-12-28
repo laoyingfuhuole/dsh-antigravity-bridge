@@ -6,7 +6,9 @@ import {
   extractAssistantReplies,
   extractPendingApprovals,
   extractPendingQuestions,
+  extractSessionTitle,
   formatEventRecord,
+  resolveWorkspacePath,
   serializeWorkspace,
 } from "./formatters.js";
 import {
@@ -109,7 +111,7 @@ export class AntigravityBridgeService {
   constructor(ctx, config = {}) {
     this.ctx = ctx;
     this.startedAt = new Date().toISOString();
-    this.pluginVersion = config.pluginVersion ?? "0.2.0";
+    this.pluginVersion = config.pluginVersion ?? "0.3.0";
     this.transport = config.transport ?? (process.platform === "win32" ? "named-pipe" : "unix-socket");
     this.defaults = {
       provider: config.defaultProvider ?? DEFAULT_OFFICIAL_PROVIDER_CANDIDATES[0],
@@ -154,7 +156,9 @@ export class AntigravityBridgeService {
   }
 
   listWorkspaces() {
-    const items = this.ctx.workspaceRegistry.list().map(serializeWorkspace);
+    const items = this.ctx.workspaceRegistry
+      .list()
+      .map((ws) => serializeWorkspace(ws, this.ctx.workspaceRegistry));
     return {
       items,
       archivedSessionIds: [...(this.ctx.workspaceRegistry.archivedSessionIds ?? [])],
@@ -172,7 +176,8 @@ export class AntigravityBridgeService {
     }
 
     const query = workspaceRef.trim();
-    const workspaces = this.ctx.workspaceRegistry.list();
+    const registry = this.ctx.workspaceRegistry;
+    const workspaces = registry.list();
 
     // 1. Exact workspaceId match
     const byId = workspaces.find((ws) => String(ws.id) === query);
@@ -195,24 +200,48 @@ export class AntigravityBridgeService {
       /^[a-zA-Z]:/.test(query)
     ) {
       const normalized = await canonicalizePath(query);
-      if (typeof this.ctx.workspaceRegistry.resolveByPath === "function") {
-        const resolved = await this.ctx.workspaceRegistry.resolveByPath(normalized);
-        if (resolved) return resolved;
+      if (typeof registry.resolveByPath === "function") {
+        try {
+          const resolved = await registry.resolveByPath(normalized);
+          if (resolved) return resolved;
+        } catch {
+          // DSH 0.4+ rejects during realpath when the directory does not exist yet.
+        }
       }
-      const byPath = workspaces.find((ws) => ws.path === normalized || ws.path === query);
+      if (typeof registry.findByMainDirectory === "function") {
+        try {
+          const matches = await registry.findByMainDirectory(normalized);
+          if (Array.isArray(matches) && matches.length > 0) return matches[0];
+        } catch {
+          // Ignore missing directory lookup errors and fall back to registered list scan.
+        }
+      }
+      const byPath = workspaces.find((ws) => {
+        const wsPath = resolveWorkspacePath(ws, registry);
+        return wsPath === normalized || wsPath === query;
+      });
       if (byPath) return byPath;
 
-      if (options.createIfMissing === true && typeof this.ctx.workspaceRegistry.create === "function") {
-        return await this.ctx.workspaceRegistry.create(normalized, options.workspaceTitle);
+      if (options.createIfMissing === true && typeof registry.create === "function") {
+        return await registry.create(normalized, options.workspaceTitle);
       }
     }
 
-    const known = workspaces.map((ws) => `${ws.title} (${ws.path})`).join(", ");
+    const known = workspaces
+      .map((ws) => `${ws.title} (${resolveWorkspacePath(ws, registry) ?? "unknown"})`)
+      .join(", ");
     throw new BridgeHttpError(
       404,
       "bridge/workspace-not-found",
       `Workspace "${query}" not found. Registered workspaces: ${known || "(none)"}`,
-      { query, workspaces: workspaces.map((ws) => ({ id: String(ws.id), title: ws.title, path: ws.path })) }
+      {
+        query,
+        workspaces: workspaces.map((ws) => ({
+          id: String(ws.id),
+          title: ws.title,
+          path: resolveWorkspacePath(ws, registry),
+        })),
+      }
     );
   }
 
@@ -246,11 +275,11 @@ export class AntigravityBridgeService {
 
     let rawItems = [];
     const controller = this.ctx.sessionController;
-    if (controller?.listState && typeof controller.listState.list === "function") {
-      rawItems = await controller.listState.list(signal);
-    } else if (typeof controller?.list === "function") {
+    if (typeof controller?.list === "function") {
       const res = await controller.list({}, signal);
       rawItems = res?.items ?? [];
+    } else if (controller?.listState && typeof controller.listState.list === "function") {
+      rawItems = await controller.listState.list(signal);
     }
 
     const items = [];
@@ -268,10 +297,10 @@ export class AntigravityBridgeService {
       const liveAgent = this.ctx.agents.get(sid);
       items.push({
         sessionId: sid,
-        title: item.title ?? null,
+        title: extractSessionTitle(item),
         workspaceId: ws ? String(ws.id) : null,
         workspaceTitle: ws?.title ?? null,
-        cwd: item.cwd ?? ws?.path ?? null,
+        cwd: item.cwd ?? resolveWorkspacePath(ws, this.ctx.workspaceRegistry),
         active: liveAgent !== undefined,
         running: liveAgent?.status === "running",
         pinned: pinnedSet.has(sid),
@@ -284,7 +313,7 @@ export class AntigravityBridgeService {
     }
 
     return {
-      workspace: workspace ? serializeWorkspace(workspace) : null,
+      workspace: workspace ? serializeWorkspace(workspace, this.ctx.workspaceRegistry) : null,
       count: items.length,
       items,
     };
@@ -365,10 +394,14 @@ export class AntigravityBridgeService {
     });
 
     const controller = this.ctx.sessionController;
-    const created = await controller.commands.create({
+    const createRequest = {
       workspaceId: workspace.id,
       ...(options.agentPreset ? { agentPreset: options.agentPreset } : {}),
-    });
+    };
+    const created =
+      typeof controller.create === "function"
+        ? await controller.create(createRequest)
+        : await controller.commands.create(createRequest);
 
     const sessionId = String(created.sessionId);
     const agent = await this.resolveLiveAgent(sessionId);
@@ -382,10 +415,14 @@ export class AntigravityBridgeService {
     let title = null;
     if (typeof options.title === "string" && options.title.trim().length > 0) {
       try {
-        const renamed = await controller.commands.rename({
+        const renameRequest = {
           sessionId,
           title: options.title.trim(),
-        });
+        };
+        const renamed =
+          typeof controller.rename === "function"
+            ? await controller.rename(renameRequest)
+            : await controller.commands.rename(renameRequest);
         title = renamed?.title ?? options.title.trim();
       } catch (error) {
         warnings.push(
@@ -398,7 +435,7 @@ export class AntigravityBridgeService {
       sessionId,
       agentPreset: created.agentPreset ?? null,
       title,
-      workspace: serializeWorkspace(workspace),
+      workspace: serializeWorkspace(workspace, this.ctx.workspaceRegistry),
       model: appliedModel,
       permission: appliedPermission,
       warnings: warnings.length > 0 ? warnings : undefined,
@@ -407,10 +444,12 @@ export class AntigravityBridgeService {
 
   async readPendingApprovals(sessionId, signal) {
     try {
-      const page = await this.ctx.sessionController.historyController.events(
-        { address: { kind: "session", sessionId }, maxMessages: 80 },
-        signal
-      );
+      const controller = this.ctx.sessionController;
+      const req = { address: { kind: "session", sessionId }, maxMessages: 80 };
+      const page =
+        typeof controller.events === "function"
+          ? await controller.events(req, signal)
+          : await controller.historyController.events(req, signal);
       return extractPendingApprovals(page?.records ?? []);
     } catch {
       return [];
@@ -475,10 +514,16 @@ export class AntigravityBridgeService {
 
   async getSessionState(sessionId, signal = new AbortController().signal) {
     const controller = this.ctx.sessionController;
-    const state = await controller.stateController.state({ sessionId }, signal);
+    const state =
+      typeof controller.state === "function"
+        ? await controller.state({ sessionId }, signal)
+        : await controller.stateController.state({ sessionId }, signal);
     let projections = null;
     try {
-      projections = await controller.historyController.projections({ sessionId }, signal);
+      projections =
+        typeof controller.projections === "function"
+          ? await controller.projections({ sessionId }, signal)
+          : await controller.historyController.projections({ sessionId }, signal);
     } catch {
       projections = null;
     }
@@ -499,20 +544,31 @@ export class AntigravityBridgeService {
       }
     }
 
+    const registry = this.ctx.workspaceRegistry;
     const workspace =
-      this.ctx.workspaceRegistry
+      (typeof registry.resolveBySession === "function"
+        ? registry.resolveBySession(sessionId)
+        : undefined) ??
+      registry
         .list()
-        .find((ws) => Array.isArray(ws.sessionIds) && ws.sessionIds.includes(sessionId)) ?? null;
+        .find((ws) => Array.isArray(ws.sessionIds) && ws.sessionIds.includes(sessionId)) ??
+      null;
 
-    const archived = (this.ctx.workspaceRegistry.archivedSessionIds ?? []).includes(sessionId);
-    const pinned = (this.ctx.workspaceRegistry.pinnedSessionIds ?? []).includes(sessionId);
+    const archived = (registry.archivedSessionIds ?? []).includes(sessionId);
+    const pinned = (registry.pinnedSessionIds ?? []).includes(sessionId);
     const pendingQuestions = extractPendingQuestions(projections);
     const pendingApprovals = await this.readPendingApprovals(sessionId, signal);
 
     return {
       sessionId,
-      workspace: workspace ? { workspaceId: String(workspace.id), title: workspace.title, path: workspace.path } : null,
-      title: projections?.values?.sessionTitle?.title ?? projections?.values?.title ?? null,
+      workspace: workspace
+        ? {
+            workspaceId: String(workspace.id),
+            title: workspace.title,
+            path: resolveWorkspacePath(workspace, registry),
+          }
+        : null,
+      title: extractSessionTitle(null, projections),
       archived,
       pinned,
       model: currentModel,
@@ -537,15 +593,16 @@ export class AntigravityBridgeService {
       Number.isInteger(options.afterSeq) && options.afterSeq >= -1 ? options.afterSeq : -1;
 
     const startedAt = Date.now();
-    const waitResult = await controller.stateController.wait(
-      {
-        sessionId,
-        timeoutMs,
-        afterSeq,
-        maxMessages,
-      },
-      signal
-    );
+    const waitRequest = {
+      sessionId,
+      timeoutMs,
+      afterSeq,
+      maxMessages,
+    };
+    const waitResult =
+      typeof controller.wait === "function"
+        ? await controller.wait(waitRequest, signal)
+        : await controller.stateController.wait(waitRequest, signal);
 
     const extracted = extractAssistantReplies(waitResult.output);
 
@@ -556,7 +613,10 @@ export class AntigravityBridgeService {
       (Array.isArray(waitResult.state?.pendingInput) && waitResult.state.pendingInput.length > 0)
     ) {
       try {
-        const projections = await controller.historyController.projections({ sessionId }, signal);
+        const projections =
+          typeof controller.projections === "function"
+            ? await controller.projections({ sessionId }, signal)
+            : await controller.historyController.projections({ sessionId }, signal);
         pendingQuestions = extractPendingQuestions(projections);
       } catch {
         pendingQuestions = [];
@@ -652,7 +712,10 @@ export class AntigravityBridgeService {
       false
     );
 
-    const preState = await controller.stateController.state({ sessionId }, signal);
+    const preState =
+      typeof controller.state === "function"
+        ? await controller.state({ sessionId }, signal)
+        : await controller.stateController.state({ sessionId }, signal);
     const beforeSeq = preState.cursor;
 
     const requestId =
@@ -668,18 +731,19 @@ export class AntigravityBridgeService {
         : () => {};
 
     try {
-      const ack = await controller.commands.prompt(
-        {
-          sessionId,
-          requestId,
-          content,
-          mode,
-        },
-        {
-          kind: "user",
-          rpcId: requestId,
-        }
-      );
+      const promptRequest = {
+        sessionId,
+        requestId,
+        content,
+        mode,
+      };
+      const ack =
+        typeof controller.prompt === "function"
+          ? await controller.prompt(promptRequest, signal)
+          : await controller.commands.prompt(promptRequest, {
+              kind: "user",
+              rpcId: requestId,
+            });
 
       if (typeof options.onEvent === "function") {
         options.onEvent({
@@ -824,6 +888,8 @@ export class AntigravityBridgeService {
 
     return {
       ...promptResult,
+      ...(createdInfo?.model ? { model: createdInfo.model } : {}),
+      ...(createdInfo?.permission ? { permission: createdInfo.permission } : {}),
       created: createdInfo !== null,
       workspace: createdInfo?.workspace ?? undefined,
       title: createdInfo?.title ?? undefined,
@@ -852,7 +918,10 @@ export class AntigravityBridgeService {
         : {}),
     };
 
-    const page = await controller.historyController.events(request, signal);
+    const page =
+      typeof controller.events === "function"
+        ? await controller.events(request, signal)
+        : await controller.historyController.events(request, signal);
     const toolNameByCallId = new Map();
     const records = (page.records ?? []).map(formatEventRecord).filter(Boolean);
     for (const rec of records) {
@@ -872,7 +941,11 @@ export class AntigravityBridgeService {
   }
 
   cancelSession(sessionId) {
-    const result = this.ctx.sessionController.commands.cancel({ sessionId });
+    const controller = this.ctx.sessionController;
+    const result =
+      typeof controller.cancel === "function"
+        ? controller.cancel({ sessionId })
+        : controller.commands.cancel({ sessionId });
     return {
       sessionId,
       accepted: Boolean(result?.accepted ?? true),
@@ -883,10 +956,15 @@ export class AntigravityBridgeService {
     if (typeof title !== "string" || title.trim().length === 0) {
       throw new BridgeHttpError(400, "bridge/bad-request", "title must be a non-empty string");
     }
-    const result = await this.ctx.sessionController.commands.rename({
+    const controller = this.ctx.sessionController;
+    const req = {
       sessionId,
       title: title.trim(),
-    });
+    };
+    const result =
+      typeof controller.rename === "function"
+        ? await controller.rename(req)
+        : await controller.commands.rename(req);
     return {
       sessionId,
       title: result?.title ?? title.trim(),

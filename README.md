@@ -257,6 +257,7 @@ Authorization: Bearer <token>
 
 ## 版本记录
 
+- **`v0.3.0`**：全面适配 DeepSeek Harness `0.4.x`（同时向下兼容 `0.2.x`–`0.3.x`）：扩展 `engines.dsh` 至 `>=0.2.0 <0.5.0-0`；适配新版 `Workspace` / `Environment` 主目录模型（`workspaceRegistry.environments.mainDirectory()`）与缺失目录查询容错；适配 `SessionSummary.projections.values.title` 会话标题与 `LlmModelReasoningInfo.defaultEffort` 默认思考强度；全面优先调用 `SessionController` 与 `PermissionPresetService` 公开 API。
 - **`v0.2.0`**：新增图片附件（`--image`）、NDJSON 实时流式进度（`--stream` / `stream`）、会话归档/置顶与 `--auto-archive`、待审批详情审计（`pendingApprovals`）、`doctor` 一键体检、`install-skill` 一键安装 Antigravity Skill、Windows Named Pipe 跨平台支持及三端 GitHub Actions CI。
 - **`v0.1.0`**：首个可用版本，提供 `0600` Unix Socket 桥接服务、工作区会话创建/续聊/等待/历史/取消、官方渠道动态模型发现与零依赖 CLI。
 
@@ -264,7 +265,7 @@ Authorization: Bearer <token>
 
 ## 开发与测试
 
-要求 Node.js `>= 22.19` 与 DeepSeek Harness `>= 0.2.0 < 0.3.0`，零第三方运行时依赖：
+要求 Node.js `>= 22.19` 与 DeepSeek Harness `>= 0.2.0 < 0.5.0-0`，零第三方运行时依赖：
 
 ```bash
 npm run check:syntax

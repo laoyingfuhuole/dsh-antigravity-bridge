@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -461,7 +461,7 @@ function createMockContext() {
   };
 }
 
-function sockRequest(socketPath, method, path, { token, body, headers } = {}) {
+function sockRequest(socketPath, method, path, { token, body, headers, cwd } = {}) {
   return new Promise((resolvePromise, rejectPromise) => {
     const payload = body === undefined ? null : JSON.stringify(body);
     const req = httpRequest(
@@ -470,6 +470,7 @@ function sockRequest(socketPath, method, path, { token, body, headers } = {}) {
         method,
         path,
         headers: {
+          ...(cwd ? { "x-dsh-cwd": encodeURIComponent(cwd) } : {}),
           ...(token ? { authorization: `Bearer ${token}` } : {}),
           ...(payload !== null
             ? {
@@ -535,6 +536,10 @@ test("dsh-antigravity-bridge v0.2.0 end-to-end: auth, images, streaming, archive
   await writeFile(badFilePath, "plain text", "utf8");
 
   const mock = createMockContext();
+  const alpha = mock.workspaces[0].path = join(tmpDir, "alpha");
+  const beta = mock.workspaces[1].path = join(tmpDir, "beta");
+  await mkdir(alpha);
+  await mkdir(beta);
   const dispose = await apply(mock.ctx, { runtimeDir });
 
   try {
@@ -573,7 +578,7 @@ test("dsh-antigravity-bridge v0.2.0 end-to-end: auth, images, streaming, archive
 
     // 4. Run with local image path + max effort; ensure desktop default model untouched
     const imgRun = await sockRequest(socketPath, "POST", "/run", {
-      token: state.token,
+      cwd: alpha, token: state.token,
       body: {
         workspace: "ALPHA",
         title: "[Antigravity] Image Audit",
@@ -595,7 +600,7 @@ test("dsh-antigravity-bridge v0.2.0 end-to-end: auth, images, streaming, archive
 
     // 5. Reject unsupported non-image file cleanly
     const badImgRun = await sockRequest(socketPath, "POST", "/run", {
-      token: state.token,
+      cwd: alpha, token: state.token,
       body: {
         workspace: "alpha",
         images: [{ path: badFilePath }],
@@ -607,7 +612,7 @@ test("dsh-antigravity-bridge v0.2.0 end-to-end: auth, images, streaming, archive
 
     // 6. Real-time NDJSON streaming on POST /run (stream: true)
     const streamRun = await sockRequest(socketPath, "POST", "/run", {
-      token: state.token,
+      cwd: beta, token: state.token,
       body: {
         workspace: "beta",
         title: "[Antigravity] Stream Test",
@@ -637,7 +642,7 @@ test("dsh-antigravity-bridge v0.2.0 end-to-end: auth, images, streaming, archive
       socketPath,
       "GET",
       `/sessions/${encodeURIComponent(imgRun.json.sessionId)}/stream?timeoutMs=5000`,
-      { token: state.token }
+      { cwd: alpha, token: state.token }
     );
     assert.equal(attachStream.status, 200);
     assert.equal(attachStream.frames[0].type, "state");
@@ -645,7 +650,7 @@ test("dsh-antigravity-bridge v0.2.0 end-to-end: auth, images, streaming, archive
 
     // 8. Auto-archive on clean idle completion + manual unarchive / pin / unpin / archive
     const ephemeralRun = await sockRequest(socketPath, "POST", "/run", {
-      token: state.token,
+      cwd: beta, token: state.token,
       body: {
         workspace: "beta",
         autoArchive: true,
@@ -660,7 +665,7 @@ test("dsh-antigravity-bridge v0.2.0 end-to-end: auth, images, streaming, archive
       socketPath,
       "POST",
       `/sessions/${encodeURIComponent(ephemeralRun.json.sessionId)}/unarchive`,
-      { token: state.token, body: {} }
+      { cwd: beta, token: state.token, body: {} }
     );
     assert.equal(unarch.status, 200);
     assert.equal(unarch.json.archived, false);
@@ -669,7 +674,7 @@ test("dsh-antigravity-bridge v0.2.0 end-to-end: auth, images, streaming, archive
       socketPath,
       "POST",
       `/sessions/${encodeURIComponent(ephemeralRun.json.sessionId)}/pin`,
-      { token: state.token, body: {} }
+      { cwd: beta, token: state.token, body: {} }
     );
     assert.equal(pinRes.status, 200);
     assert.equal(pinRes.json.pinned, true);
@@ -679,14 +684,14 @@ test("dsh-antigravity-bridge v0.2.0 end-to-end: auth, images, streaming, archive
       socketPath,
       "POST",
       `/sessions/${encodeURIComponent(ephemeralRun.json.sessionId)}/unpin`,
-      { token: state.token, body: {} }
+      { cwd: beta, token: state.token, body: {} }
     );
     assert.equal(unpinRes.status, 200);
     assert.equal(unpinRes.json.pinned, false);
 
     // 9. Pending approval details + autoArchive skipped when input-required
     const apprRun = await sockRequest(socketPath, "POST", "/run", {
-      token: state.token,
+      cwd: beta, token: state.token,
       body: {
         workspace: "beta",
         autoArchive: true,
@@ -712,13 +717,13 @@ test("dsh-antigravity-bridge v0.2.0 end-to-end: auth, images, streaming, archive
       socketPath,
       "GET",
       `/sessions/${encodeURIComponent(apprRun.json.sessionId)}/state`,
-      { token: state.token }
+      { cwd: beta, token: state.token }
     );
     assert.equal(afterDecisionState.json.pendingApprovals.length, 0);
 
     // 10. Pending question detection & answer submission
     const askRes = await sockRequest(socketPath, "POST", "/run", {
-      token: state.token,
+      cwd: beta, token: state.token,
       body: { workspace: "beta", text: "[ASK] trigger question" },
     });
     assert.equal(askRes.status, 200);
@@ -730,7 +735,7 @@ test("dsh-antigravity-bridge v0.2.0 end-to-end: auth, images, streaming, archive
       "POST",
       `/sessions/${encodeURIComponent(askRes.json.sessionId)}/answer`,
       {
-        token: state.token,
+        cwd: beta, token: state.token,
         body: { callId: "call-q-1", answers: [{ id: "q1", selected: ["yes"] }] },
       }
     );
@@ -739,7 +744,7 @@ test("dsh-antigravity-bridge v0.2.0 end-to-end: auth, images, streaming, archive
 
     // 11. Model reasoningEffort fallback (max -> high with warning)
     const fallbackRes = await sockRequest(socketPath, "POST", "/run", {
-      token: state.token,
+      cwd: beta, token: state.token,
       body: {
         workspace: "beta",
         model: "deepseek-v4-preview",
@@ -764,7 +769,7 @@ test("dsh-antigravity-bridge v0.2.0 end-to-end: auth, images, streaming, archive
       "--state-file",
       statePath,
       "[TOOLS] cli stream with image",
-    ]);
+    ], { cwd: alpha });
     const cliFrames = streamCliOut
       .split("\n")
       .map((l) => l.trim())
@@ -841,7 +846,7 @@ test("DSH 0.4.x contract: Workspace environments, public SessionController, titl
       "env-gamma",
       {
         id: "env-gamma",
-        resources: [{ kind: "dir", path: "/tmp/mock-ws/gamma" }],
+        resources: [{ kind: "dir", path: tmpDir }],
       },
     ],
   ]);
@@ -919,7 +924,7 @@ test("DSH 0.4.x contract: Workspace environments, public SessionController, titl
     return agent;
   }
 
-  makeAgent("session-v04-1", "/tmp/mock-ws/gamma");
+  makeAgent("session-v04-1", tmpDir);
 
   const ctx = {
     effect(fn) {
@@ -1099,43 +1104,43 @@ test("DSH 0.4.x contract: Workspace environments, public SessionController, titl
     const tok = state.token;
 
     // 1. Workspaces resolve path via environments.mainDirectory()
-    const wsRes = await sockRequest(state.socketPath, "GET", "/workspaces", { token: tok });
+    const wsRes = await sockRequest(state.socketPath, "GET", "/workspaces", { cwd: tmpDir, token: tok });
     assert.equal(wsRes.status, 200);
-    assert.equal(wsRes.json.items[0].path, "/tmp/mock-ws/gamma");
+    assert.equal(wsRes.json.items[0].path, tmpDir);
     assert.equal(wsRes.json.items[0].defaultEnvironmentId, "env-gamma");
 
     // 2. Non-existent workspace path returns clean 404 with resolved paths (not ENOENT crash / undefined)
     const missingWs = await sockRequest(state.socketPath, "POST", "/sessions", {
-      token: tok,
+      cwd: tmpDir, token: tok,
       body: { workspace: "/tmp/mock-ws/nonexistent-dir" },
     });
     assert.equal(missingWs.status, 404);
-    assert.match(missingWs.json.error.message, /\/tmp\/mock-ws\/gamma/);
+    assert.ok(missingWs.json.error.message.includes(tmpDir));
     assert.doesNotMatch(missingWs.json.error.message, /undefined/);
 
     // 3. Models expose defaultReasoningEffort from reasoning.defaultEffort
-    const modelsRes = await sockRequest(state.socketPath, "GET", "/models", { token: tok });
+    const modelsRes = await sockRequest(state.socketPath, "GET", "/models", { cwd: tmpDir, token: tok });
     assert.equal(modelsRes.status, 200);
     assert.equal(modelsRes.json.models[0].defaultReasoningEffort, "medium");
 
     // 4. Sessions list extracts title from projections.values.title
-    const sessRes = await sockRequest(state.socketPath, "GET", "/sessions?workspace=gamma", { token: tok });
+    const sessRes = await sockRequest(state.socketPath, "GET", "/sessions?workspace=gamma", { cwd: tmpDir, token: tok });
     assert.equal(sessRes.status, 200);
     assert.equal(sessRes.json.items[0].title, "Existing v0.4 Title");
-    assert.equal(sessRes.json.workspace.path, "/tmp/mock-ws/gamma");
+    assert.equal(sessRes.json.workspace.path, tmpDir);
 
     // 5. Run task using path lookup, public SessionController, setPreset, and defaultEffort fallback (high -> medium)
     const runRes = await sockRequest(state.socketPath, "POST", "/run", {
-      token: tok,
+      cwd: tmpDir, token: tok,
       body: {
-        workspace: "/tmp/mock-ws/gamma",
+        workspace: tmpDir,
         title: "[Antigravity] v0.4 Smoke",
         reasoningEffort: "high",
         text: "ping v0.4",
       },
     });
     assert.equal(runRes.status, 200);
-    assert.equal(runRes.json.workspace.path, "/tmp/mock-ws/gamma");
+    assert.equal(runRes.json.workspace.path, tmpDir);
     assert.equal(runRes.json.model.reasoningEffort, "medium");
     assert.equal(runRes.json.permission.applied, true);
     assert.equal(runRes.json.permission.preset, "danger-full-access");
@@ -1148,11 +1153,11 @@ test("DSH 0.4.x contract: Workspace environments, public SessionController, titl
       state.socketPath,
       "GET",
       `/sessions/${encodeURIComponent(runRes.json.sessionId)}/state`,
-      { token: tok }
+      { cwd: tmpDir, token: tok }
     );
     assert.equal(stRes.status, 200);
     assert.equal(stRes.json.title, "[Antigravity] v0.4 Smoke");
-    assert.equal(stRes.json.workspace.path, "/tmp/mock-ws/gamma");
+    assert.equal(stRes.json.workspace.path, tmpDir);
   } finally {
     await dispose();
     await rm(tmpDir, { recursive: true, force: true });
@@ -1305,10 +1310,11 @@ test("doctor cannot pass unrelated model providers as official", async () => {
 test("Codex and Antigravity share one socket, keep separate skills and explicitly hand off a session", async () => {
   const dir = await mkdtemp(join(tmpdir(), "dsh-clients-"));
   const { mock } = fixture();
+  mock.workspaces[0].path = dir;
   const dispose = await apply(mock.ctx, { runtimeDir: join(dir, "antigravity-bridge") });
   const env = { ...process.env, HOME: dir, USERPROFILE: dir, DSH_HOME: dir };
   const cli = async (...args) => JSON.parse((await execFileAsync(process.execPath,
-    [CLI_BIN, ...args, "--json"], { env })).stdout);
+    [CLI_BIN, ...args, "--json"], { env, cwd: dir })).stdout);
   try {
     const original = await cli("install-skill");
     const before = await readFile(original.skillPath, "utf8");
@@ -1394,4 +1400,111 @@ test("context-only queue items do not block reconfigure, tilde paths expand, and
     { code: "bridge/permission-not-applied" }
   );
   assert.equal(mock.workspaces[1].sessionIds.length, beforeCount);
+});
+
+test("caller directory uses the nearest registered real ancestor, with no fallbacks", async () => {
+  const root = await mkdtemp(join(tmpdir(), "dsh-scope-"));
+  try {
+    const { service, mock } = fixture();
+    const [outer, inner] = mock.workspaces;
+    outer.path = join(root, "project");
+    inner.path = join(outer.path, "nested");
+    const child = join(inner.path, "sub");
+    const sibling = join(root, "project-two");
+    await mkdir(child, { recursive: true });
+    await mkdir(sibling);
+    const match = (cwd) => service.workspaceForDirectory(cwd);
+    assert.equal((await match(outer.path)).id, outer.id);
+    assert.equal((await match(child)).id, inner.id);
+    await assert.rejects(match(sibling), { code: "bridge/workspace-not-registered" });
+    await assert.rejects(match("relative"), { code: "bridge/cwd-required" });
+    await assert.rejects(match(join(root, "missing")), { code: "bridge/invalid-cwd" });
+    const alias = join(outer.path, "alias");
+    await symlink(sibling, alias, process.platform === "win32" ? "junction" : "dir");
+    await assert.rejects(match(alias), { code: "bridge/workspace-not-registered" });
+    inner.path = outer.path;
+    await assert.rejects(match(child), { code: "bridge/ambiguous-workspace" });
+    mock.workspaces.pop();
+    await assert.rejects(match(sibling), { code: "bridge/workspace-not-registered" });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI and socket enforce one existing workspace on creation, handoff, reads and controls", async () => {
+  const root = await mkdtemp(join(tmpdir(), "dsh-registered-"));
+  const { mock, sid, service } = fixture();
+  const [alpha, beta] = mock.workspaces;
+  alpha.path = join(root, "项目 A");
+  beta.path = join(root, "项目 B");
+  const child = join(beta.path, "component");
+  await mkdir(alpha.path);
+  await mkdir(child, { recursive: true });
+  let registrations = 0;
+  mock.ctx.workspaceRegistry.create = () => { registrations++; throw new Error("unexpected creation"); };
+  const runtimeDir = join(root, "runtime");
+  const dispose = await apply(mock.ctx, { runtimeDir });
+  try {
+    const statePath = join(runtimeDir, "state.json");
+    const { socketPath, token } = JSON.parse(await readFile(statePath, "utf8"));
+    const cli = async (cwd, ...args) => JSON.parse((await execFileAsync(process.execPath,
+      [CLI_BIN, "--state-file", statePath, "--json", ...args], { cwd })).stdout);
+    const request = (method, path, body, cwd = child) =>
+      sockRequest(socketPath, method, path, { token, body, cwd });
+
+    for (const client of ["antigravity", "codex"]) {
+      const current = await cli(child, "--client", client, "workspace");
+      assert.equal(current.workspace.workspaceId, beta.id);
+      await assert.rejects(cli(root, "run", "--client", client, "--workspace", "beta", "test"), /workspace-not-registered/);
+      await assert.rejects(cli(child, "run", "--client", client, "--workspace", alpha.id, "test"), /workspace-mismatch/);
+      await assert.rejects(cli(child, "send", sid, "--client", client, "test"), /workspace-mismatch/);
+    }
+    await assert.rejects(cli(child, "run", "--create-workspace", "test"), /creation is disabled/);
+    await assert.rejects(cli(child, "create", "--create-workspace=true"), /creation is disabled/);
+    await assert.rejects(cli(child, "run", "--session", sid, "test"), /workspace-mismatch/);
+    await assert.rejects(cli(child, "sessions", "--workspace", alpha.id), /workspace-mismatch/);
+    await assert.rejects(cli(child, "create", "--workspace", alpha.path), /workspace-mismatch/);
+    assert.equal((await cli(child, "sessions")).items.length, 0);
+
+    const missingHeader = await sockRequest(socketPath, "POST", "/run",
+      { token, body: { workspace: alpha.id, text: "legacy" } });
+    assert.equal(missingHeader.json.error.code, "bridge/cwd-required");
+    const crossStream = await request("POST", "/run", { sessionId: sid, stream: true, text: "test" });
+    assert.equal(crossStream.status, 409);
+    assert.equal(crossStream.json.error.code, "bridge/workspace-mismatch");
+    for (const path of ["/sessions", "/run"]) {
+      const create = await request("POST", path, { workspace: root, createWorkspaceIfMissing: true, text: "test" });
+      assert.equal(create.json.error.code, "bridge/workspace-creation-disabled");
+      const cross = await request("POST", path, { workspace: alpha.id, text: "test", stream: true });
+      assert.equal(cross.json.error.code, "bridge/workspace-mismatch");
+    }
+    for (const [method, actions] of [
+      ["GET", ["state", "history", "stream"]],
+      ["POST", ["prompt", "wait", "cancel", "rename", "archive", "unarchive", "pin", "unpin", "answer"]],
+    ]) {
+      for (const action of actions) {
+        const reply = await request(method, `/sessions/${sid}/${action}`, method === "POST" ? { text: "test" } : undefined);
+        assert.equal(reply.json.error.code, "bridge/workspace-mismatch", action);
+      }
+    }
+    await assert.rejects(service.runTask({ workspace: root, createWorkspaceIfMissing: true, text: "test" }));
+    assert.equal(registrations, 0);
+    assert.equal(mock.receivedPrompts.length, 0);
+    assert.deepEqual(alpha.sessionIds, [sid]);
+    assert.deepEqual(beta.sessionIds, []);
+
+    const created = await cli(child, "create", "--client", "antigravity", "--permission", "read-only");
+    assert.equal(created.workspace.workspaceId, beta.id);
+    const same = await cli(beta.path, "send", created.sessionId, "--client", "codex", "mock");
+    assert.equal(same.verified, true);
+    const task = await cli(child, "run", "--client", "codex", "--permission", "read-only", "mock");
+    assert.equal(task.workspace.workspaceId, beta.id);
+    const local = await cli(child, "sessions");
+    assert.equal(local.items.length, 2);
+    assert.ok(local.items.every((s) => s.workspaceId === beta.id));
+    assert.equal(registrations, 0);
+  } finally {
+    await dispose();
+    await rm(root, { recursive: true, force: true });
+  }
 });

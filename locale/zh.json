@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Antigravity 与 Codex 本机工作区桥接",
-    "description": "在 DSH 桌面端开启仅当前用户可访问的私有 Unix Socket，让 Antigravity、Codex 等本机主 Agent 直接在指定工作区创建或续聊原生对话，复用官方渠道、已装插件与工作区隔离记忆。"
+    "description": "在 DSH 桌面端开启仅当前用户可访问的私有 Unix Socket，让 Antigravity、Codex 等本机主 Agent 仅在调用方当前已登记的工作区创建或续聊原生对话，复用官方渠道、已装插件与工作区隔离记忆。"
   }
 }

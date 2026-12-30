@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { WORKSPACE_POLICY } from "../src/clients.js";
 import { resolveBridgePaths } from "../src/paths.js";
 
 const exec = promisify(execFile);
@@ -27,6 +28,8 @@ test("incomplete HTTP, malformed NDJSON, missing done and invalid state fail vis
     await writeFile(statePath, "{}", { mode: 0o600 });
     await assert.rejects(call("doctor"), (e) => e.code === 1 && JSON.parse(e.stdout).ok === false);
     await writeFile(statePath, JSON.stringify({ socketPath, token: "mock" }));
+    await assert.rejects(call("status"), /does not enforce the current workspace/);
+    await writeFile(statePath, JSON.stringify({ socketPath, token: "mock", workspacePolicy: WORKSPACE_POLICY }));
     for (const cmd of ["status", "stream"]) {
       respond = (res) => {
         res.writeHead(200, { "content-length": 500 });

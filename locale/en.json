@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Antigravity & Codex Local Workspace Bridge",
-    "description": "Exposes a user-only 0600 Unix domain socket inside DSH Desktop so Antigravity, Codex, or another local orchestrator can create and resume native workspace conversations with your installed plugins and official models."
+    "description": "Exposes a user-only 0600 Unix domain socket inside DSH Desktop so Antigravity, Codex, or another local orchestrator can create and resume native conversations in the caller's current registered workspace with your installed plugins and official models."
   }
 }

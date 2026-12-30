@@ -15,7 +15,7 @@ import {
   resolveDesktopProfilePackagePath,
   resolveGlobalSkillDir,
 } from "../src/paths.js";
-import { clientLabel } from "../src/clients.js";
+import { clientLabel, WORKSPACE_POLICY } from "../src/clients.js";
 import { renderBridgeSkill } from "../src/skill-template.js";
 
 const CLI_FILE = fileURLToPath(import.meta.url);
@@ -23,18 +23,22 @@ const CLI_FILE = fileURLToPath(import.meta.url);
 function usage() {
   return `Usage: dsh-antigravity <command> [options]
 
+Session commands use the nearest registered workspace containing the current directory.
+--workspace only checks that match. The bridge cannot create or switch workspaces.
+
 Commands:
   health                                 Check bridge & official model readiness
   doctor [--client codex|antigravity]    Run end-to-end diagnostics (DSH, socket, safety-net, skill)
   install-skill [--client codex|antigravity] [--target DIR] [--force] [--print]
                                          Install the selected client's SKILL.md (default: Antigravity)
+  workspace                              Show the current registered workspace (from cwd)
   workspaces                             List registered DSH Desktop workspaces
   models [--provider <id>] [--all]       List available models and reasoning efforts
   sessions [--workspace <ref>] [--limit N] [--archived]
                                          List recent sessions
-  create --workspace <ref> [--title T] [--model M] [--provider P] [--effort high|max] [--permission P]
+  create [--workspace <ref>] [--title T] [--model M] [--provider P] [--effort high|max] [--permission P]
                                          Create a new session in a workspace
-  run --workspace <ref> [--title T] [--session <id>] [--model M] [--provider P] [--effort high|max]
+  run [--workspace <ref>] [--title T] [--session <id>] [--model M] [--provider P] [--effort high|max]
       [--permission P] [--image PATH]... [--stream] [--auto-archive] [--async] [--timeout SEC]
       [--steer] [--stdin | <prompt...>]
                                          Run a task in a workspace (new or existing session)
@@ -75,7 +79,6 @@ const BOOLEAN_FLAGS = new Set([
   "stream",
   "auto-archive",
   "stop-activity",
-  "create-workspace",
   "force",
   "print",
 ]);
@@ -87,6 +90,9 @@ function parseArgs(argv) {
   const flags = {};
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
+    if (arg === "--create-workspace" || arg.startsWith("--create-workspace=")) {
+      throw new Error("Workspace creation is disabled. Run the bridge from the current registered workspace.");
+    }
     if (arg === "--") {
       positionals.push(...argv.slice(i + 1));
       break;
@@ -179,6 +185,7 @@ async function requestBridge(state, method, path, body, timeoutMs, onFrame) {
       socketPath: state.socketPath, path, method, timeout: timeoutMs,
       headers: {
         authorization: `Bearer ${state.token}`,
+        "x-dsh-cwd": encodeURIComponent(process.cwd()),
         ...(onFrame ? { accept: "application/x-ndjson" } : {}),
         ...(payload === null ? {} : {
           "content-type": "application/json; charset=utf-8",
@@ -360,6 +367,11 @@ function printHuman(command, data) {
       );
       return;
     }
+    case "workspace": {
+      const ws = data.workspace;
+      console.log(`${ws.title}  id=${ws.workspaceId}  ${ws.path}`);
+      return;
+    }
     case "workspaces": {
       for (const ws of data.items ?? []) {
         console.log(`- ${ws.title}  [${ws.sessionCount} sessions]  id=${ws.workspaceId}`);
@@ -528,6 +540,11 @@ async function runDoctor(flags) {
 
   // 5. Official DeepSeek models
   if (health) {
+    if (health.workspacePolicy !== WORKSPACE_POLICY || state?.workspacePolicy !== WORKSPACE_POLICY) {
+      addCheck("workspace-policy", "fail", "Reload the updated bridge in DSH Desktop before using session commands");
+    } else {
+      addCheck("workspace-policy", "pass", "Sessions are limited to the caller's current registered workspace");
+    }
     const models = health.officialModels ?? [];
     if (models.length > 0) {
       const summary = models.map((m) => `${m.provider}/${m.id}`).join(", ");
@@ -652,6 +669,12 @@ async function main() {
   }
 
   const state = await loadState(flags["state-file"]);
+  if (!["health", "models", "workspaces"].includes(command) && state.workspacePolicy !== WORKSPACE_POLICY) {
+    throw new Error("The running bridge does not enforce the current workspace. Reload the plugin in DSH Desktop.");
+  }
+  if (flags.workspace !== undefined && !["sessions", "create", "run", "send"].includes(command)) {
+    throw new Error("This command does not accept --workspace. Session IDs must belong to the current workspace.");
+  }
   if (flags.client && ["run", "create", "send"].includes(command) && !state.clients?.includes(flags.client)) {
     throw new Error("The running bridge does not support --client yet. Reload the plugin in DSH Desktop.");
   }
@@ -660,6 +683,10 @@ async function main() {
   switch (command) {
     case "health": {
       result = await callBridge(state, "GET", "/health", undefined, 15_000);
+      break;
+    }
+    case "workspace": {
+      result = await callBridge(state, "GET", "/workspace", undefined, 15_000);
       break;
     }
     case "workspaces": {
@@ -676,7 +703,7 @@ async function main() {
     }
     case "sessions": {
       const params = new URLSearchParams();
-      if (flags.workspace) params.set("workspace", flags.workspace);
+      if (flags.workspace !== undefined) params.set("workspace", flags.workspace);
       if (flags.limit) params.set("limit", flags.limit);
       if (flags.archived) params.set("includeArchived", "1");
       const qs = params.toString() ? `?${params.toString()}` : "";
@@ -684,7 +711,6 @@ async function main() {
       break;
     }
     case "create": {
-      if (!flags.workspace) throw new Error("create requires --workspace <ref>");
       result = await callBridge(
         state,
         "POST",
@@ -697,16 +723,12 @@ async function main() {
           model: flags.model,
           reasoningEffort: flags.effort,
           permissionPreset: flags.permission,
-          createWorkspaceIfMissing: Boolean(flags["create-workspace"]),
         },
         30_000
       );
       break;
     }
     case "run": {
-      if (!flags.workspace && !flags.session) {
-        throw new Error("run requires --workspace <ref> or --session <sessionId>");
-      }
       const promptParts = positionals.slice(1);
       const text =
         flags.stdin || (promptParts.length === 1 && promptParts[0] === "-")
@@ -732,7 +754,6 @@ async function main() {
         wait: !flags.async,
         autoArchive: Boolean(flags["auto-archive"]),
         timeoutMs,
-        createWorkspaceIfMissing: Boolean(flags["create-workspace"]),
       };
 
       if (flags.stream) {

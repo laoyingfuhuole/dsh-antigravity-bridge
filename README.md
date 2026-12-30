@@ -2,7 +2,16 @@
 
 面向 **DeepSeek Harness (DSH) 桌面端**的本机私有工作区桥接插件。
 
-它运行在正在运行的 DSH 桌面端 Host 内部，通过仅当前用户可访问的本地私有通道（macOS / Linux 使用 `0600` Unix Domain Socket，Windows 使用 Named Pipe，均强制校验随机 Bearer Token），让 **Antigravity、Codex** 或其他本机主 Agent / 自动化脚本直接在你的 DSH 工作区中发起或续聊原生对话——就像多了一位随时待命、自带全套插件与工作区记忆的本机协作员工。
+插件运行在 DSH 桌面端内。Antigravity 和 Codex 共用一条带身份校验的本机通道，在当前任务所属的工作区创建或接续原生会话。
+
+## 共用工作区规则
+
+**用户已确认，助手在哪个工作区工作，DSH 就在哪个工作区工作。** 桥接只能使用用户已在 DSH 登记的工作区。助手可以在其中新建会话，不能新建工作区，也不能切到其他工作区派活。
+
+- 在任务目录运行 CLI。插件按实际目录逐级向上查找最近的已登记根目录。比如当前目录为 `VSCode/项目甲/src`，若只登记了 `VSCode`，则在 `VSCode` 内创建会话。派发时写清项目相对路径和文件范围。
+- 工作区没有登记、当前目录不可用或同一根目录对应多个工作区时停止。即使只登记了一个无关工作区，也不会借用。禁止为派活临时切换目录。
+- `workspace --json` 只读检查当前匹配。传入 `--workspace` 只能核对当前工作区。跨区的创建、续聊、查询、等待、审批答复和会话管理都会失败。直接调用本机接口也必须提供当前工作目录。
+- 旧版的 `--create-workspace` 和 `createWorkspaceIfMissing: true` 已禁用。升级后同步更新 CLI 与桌面端插件，`doctor` 的 `workspace-policy` 项可确认插件已加载新规则。
 
 ---
 
@@ -86,21 +95,23 @@ node bin/dsh-antigravity.mjs install-skill --client antigravity
 ```bash
 node bin/dsh-antigravity.mjs doctor --client codex
 node bin/dsh-antigravity.mjs doctor --client antigravity
-node bin/dsh-antigravity.mjs workspaces --json
+node bin/dsh-antigravity.mjs workspace --json
 ```
 
-体检只读。旧版插件需要在桌面端重载后才能识别新的客户端标记。不同任务各自执行 run，指定 `--client` 时新会话标题自动带 `[Codex]` 或 `[Antigravity]`。接力前核对会话归属、权限和运行状态，使用同一个会话 ID 续聊。先确定彼此负责哪些文件。
+体检只读。安装时从桥接仓库运行命令。委派时留在任务目录，用 CLI 的绝对路径。不同任务各自执行 run，指定 `--client` 时新会话标题自动带 `[Codex]` 或 `[Antigravity]`。接力前核对会话归属、权限和运行状态，使用同一个会话 ID 续聊。先确定彼此负责哪些文件。
+
+示例中的 `BRIDGE_CLI` 为本仓库 `bin/dsh-antigravity.mjs` 的绝对路径。
 
 ```bash
-# 环境变量 WORKSPACE_ID 和 SESSION_ID 分别取自 workspaces 及 run 的输出
-node bin/dsh-antigravity.mjs run --client antigravity --workspace "$WORKSPACE_ID" \
+# 环境变量 WORKSPACE_ID 和 SESSION_ID 分别取自 workspace.workspaceId 和 run 的 sessionId
+node "$BRIDGE_CLI" run --client antigravity --workspace "$WORKSPACE_ID" \
   --title "文档审阅" --permission read-only --json "列出需要核对的段落。"
-node bin/dsh-antigravity.mjs status "$SESSION_ID" --json
-node bin/dsh-antigravity.mjs send "$SESSION_ID" --client codex --workspace "$WORKSPACE_ID" \
+node "$BRIDGE_CLI" status "$SESSION_ID" --json
+node "$BRIDGE_CLI" send "$SESSION_ID" --client codex --workspace "$WORKSPACE_ID" \
   --permission read-only --json "按刚才的清单核对第 2 项。"
 ```
 
-`client` 是协作标记，不能充当权限凭证。两端能访问同一用户授权的会话。续聊保留原题，只改思考强度时沿用会话模型。相同会话并发提交或忙时切换模型、权限会收到 409。正常的无配置变更续聊仍可入队或纠偏。
+`client` 是协作标记，不能充当权限凭证。两端能在当前工作区内接力。续聊保留原题，只改思考强度时沿用会话模型。相同会话并发提交或忙时切换模型、权限会收到 409。正常的无配置变更续聊仍可入队或纠偏。
 
 ### 4. 卸载
 
@@ -113,69 +124,65 @@ node bin/dsh-antigravity.mjs send "$SESSION_ID" --client codex --workspace "$WOR
 
 ## CLI 使用指南（`dsh-antigravity`）
 
-仓库内置零外部依赖命令行工具 `bin/dsh-antigravity.mjs`，所有命令均支持 `--json` 输出结构化 JSON（搭配 `--stream` 时逐行输出 NDJSON 事件）。
+后续示例用环境变量 `BRIDGE_CLI` 表示本仓库 `bin/dsh-antigravity.mjs` 的绝对路径，运行命令时保持当前任务目录。仓库内置零外部依赖命令行工具 `bin/dsh-antigravity.mjs`，所有命令均支持 `--json` 输出结构化 JSON（搭配 `--stream` 时逐行输出 NDJSON 事件）。
 
 ### 环境检查、工作区与模型
 
 ```bash
 # 体检 / 健康检查
-node bin/dsh-antigravity.mjs doctor
-node bin/dsh-antigravity.mjs health
+node "$BRIDGE_CLI" doctor
+node "$BRIDGE_CLI" health
 
-# 列出 DSH 桌面端已注册工作区
-node bin/dsh-antigravity.mjs workspaces
+# 查看当前匹配与已登记工作区的只读清单
+node "$BRIDGE_CLI" workspace --json
+node "$BRIDGE_CLI" workspaces
 
 # 查看官方渠道可用模型、视觉支持与思考强度（加 --all 查看全部渠道）
-node bin/dsh-antigravity.mjs models
-node bin/dsh-antigravity.mjs models --all
+node "$BRIDGE_CLI" models
+node "$BRIDGE_CLI" models --all
 
-# 列出某工作区最近会话（加 --archived 包含已归档会话）
-node bin/dsh-antigravity.mjs sessions --workspace my-workspace --limit 20
+# 列出当前工作区最近会话（加 --archived 包含已归档会话）
+node "$BRIDGE_CLI" sessions --limit 20
 ```
 
 ### 派发任务（支持图片、流式进度、自动归档）
 
-`--workspace` 支持 **工作区名称**（不区分大小写）、**工作区 UUID** 或 **目录绝对路径**。
+可选的 `--workspace` 可用工作区 ID、唯一名称或已登记的根目录绝对路径来核对归属。
 
 ```bash
 # 基础同步执行（默认 deepseek-account/deepseek-flash + effort=high + danger-full-access）
-node bin/dsh-antigravity.mjs run \
-  --workspace my-workspace \
+node "$BRIDGE_CLI" run \
   --title "[Antigravity] 文档核对" \
   "请读取当前目录的业务规范，汇总待确认问题清单。"
 
 # 开启实时流式进度 + max 思考强度
-node bin/dsh-antigravity.mjs run \
-  --workspace my-project \
+node "$BRIDGE_CLI" run \
   --title "[Antigravity] 架构审查" \
   --effort max \
   --stream \
   "请深入分析模块边界并提出重构建议。"
 
 # 附带单张或多张本地图片（截图、设计稿、长图）
-node bin/dsh-antigravity.mjs run \
-  --workspace my-project \
+node "$BRIDGE_CLI" run \
   --title "[Antigravity] 界面核对" \
   --image ./screenshots/page-1.png \
   --image ./screenshots/page-2.png \
   "请对比两张截图的布局差异并指出异常点。"
 
 # 一次性跑腿单：成功完成后自动归档，不刷屏桌面端侧栏
-node bin/dsh-antigravity.mjs run \
-  --workspace my-workspace \
+node "$BRIDGE_CLI" run \
   --title "[Antigravity] 快速查询" \
   --auto-archive \
   "统计当前目录下各 Markdown 文件的字数与最后修改时间。"
 
 # 切换模型（如 Pro 或未来新发布的官方模型）
-node bin/dsh-antigravity.mjs run \
-  --workspace my-project \
+node "$BRIDGE_CLI" run \
   --model deepseek-v4-pro \
   --effort high \
   "请审阅本次设计方案。"
 
 # 通过标准输入传入长提示词
-node bin/dsh-antigravity.mjs run --workspace my-workspace --title "[Antigravity] 长任务" --stdin <<'EOF'
+node "$BRIDGE_CLI" run --title "[Antigravity] 长任务" --stdin <<'EOF'
 请逐项检查目录中的最新文档，并输出带文件路径的核对表。
 EOF
 ```
@@ -184,33 +191,33 @@ EOF
 
 ```bash
 # 异步发起，立即返回 sessionId、beforeSeq 和 requestId
-node bin/dsh-antigravity.mjs run --workspace my-workspace --title "[Antigravity] 后台整理" --async --json "整理目录文件清单"
+node "$BRIDGE_CLI" run --title "[Antigravity] 后台整理" --async --json "整理目录文件清单"
 
 # 查看运行状态、待答提问与待审批命令
-node bin/dsh-antigravity.mjs status <sessionId> --json
+node "$BRIDGE_CLI" status <sessionId> --json
 
 # 实时挂载观看某个正在执行的会话进度
-node bin/dsh-antigravity.mjs stream <sessionId> --timeout 300
+node "$BRIDGE_CLI" stream <sessionId> --timeout 300
 
 # 等待指定请求结束。若另一条消息已接手，会返回 superseded，不把后续回复归给该任务
-node bin/dsh-antigravity.mjs wait <sessionId> --after-seq <beforeSeq> --request-id <requestId> --timeout 300 --json
+node "$BRIDGE_CLI" wait <sessionId> --after-seq <beforeSeq> --request-id <requestId> --timeout 300 --json
 
 # 在同一会话继续追问（支持 --image、--stream、--steer 纠偏）
-node bin/dsh-antigravity.mjs send <sessionId> --stream "请补充第 3 部分的细节"
+node "$BRIDGE_CLI" send <sessionId> --stream "请补充第 3 部分的细节"
 
 # 分页查看历史
-node bin/dsh-antigravity.mjs history <sessionId> --limit 30
+node "$BRIDGE_CLI" history <sessionId> --limit 30
 
 # 侧栏归档、恢复、置顶、取消置顶、重命名与中止
-node bin/dsh-antigravity.mjs archive <sessionId>
-node bin/dsh-antigravity.mjs unarchive <sessionId>
-node bin/dsh-antigravity.mjs pin <sessionId>
-node bin/dsh-antigravity.mjs unpin <sessionId>
-node bin/dsh-antigravity.mjs rename <sessionId> "[Antigravity] 已完成核对"
-node bin/dsh-antigravity.mjs cancel <sessionId>
+node "$BRIDGE_CLI" archive <sessionId>
+node "$BRIDGE_CLI" unarchive <sessionId>
+node "$BRIDGE_CLI" pin <sessionId>
+node "$BRIDGE_CLI" unpin <sessionId>
+node "$BRIDGE_CLI" rename <sessionId> "[Antigravity] 已完成核对"
+node "$BRIDGE_CLI" cancel <sessionId>
 
 # 回复挂起的 ask_user_question（仅 continued 可用，open 请在桌面端回答）
-node bin/dsh-antigravity.mjs answer <sessionId> \
+node "$BRIDGE_CLI" answer <sessionId> \
   --call-id <callId> \
   --answers-json '[{"id":"q1","selected":["允许"]}]'
 ```
@@ -220,7 +227,7 @@ node bin/dsh-antigravity.mjs answer <sessionId> \
 | 参数 | 说明 | 默认值 |
 | :--- | :--- | :--- |
 | `--client <name>` | 客户端标记或安装和体检目标，可用 codex、antigravity | 兼容旧调用 |
-| `--workspace <ref>` | 目标工作区（标题 / UUID / 绝对路径） | — |
+| `--workspace <ref>` | 核对调用方工作区（标题 / ID / 根目录绝对路径） | 自动匹配当前目录 |
 | `--title <text>` | 设置会话标题（便于在桌面端侧栏识别） | 自动生成 |
 | `--provider <id>` | 模型渠道 ID | `deepseek-account` |
 | `--model <id>` | 模型 ID（通过 `models` 查看实时列表） | `deepseek-flash` |
@@ -245,13 +252,16 @@ node bin/dsh-antigravity.mjs answer <sessionId> \
 Authorization: Bearer <token>
 ```
 
+除 `GET /health`、`GET /models` 和 `GET /workspaces` 外，须同时设置 `X-DSH-Cwd` 为 `encodeURIComponent(process.cwd())`。插件解析真实路径并核对工作区与会话归属。该目录由本机客户端声明，用于防止误派。它无法验证调用方的 IDE 窗口或阻止持有令牌的程序谎报路径。
+
 | 方法与路径 | 说明 |
 | :--- | :--- |
 | `GET /health` | 插件版本、PID、平台/传输类型、默认配置、`cc-safety-net` 状态与官方模型概览 |
+| `GET /workspace` | 当前工作目录匹配的工作区 ID、名称和路径 |
 | `GET /workspaces` | 列出桌面端已注册工作区及归档/置顶会话列表 |
 | `GET /models?provider=&all=1` | 查询实时模型目录、视觉模态、上下文窗口与思考强度 |
 | `GET /sessions?workspace=&limit=&includeArchived=` | 查询工作区会话列表与运行状态 |
-| `POST /sessions` | 在指定工作区创建并挂载原生会话 |
+| `POST /sessions` | 在当前工作区创建并挂载原生会话 |
 | `POST /run` | 一步完成创建（或续聊）+ 模型/权限配置 + 文本/图片发送 + 可选流式等待与自动归档 |
 | `POST /sessions/:id/prompt` | 向指定会话发送新消息（支持 `images` 与 `stream: true`） |
 | `GET /sessions/:id/state` | 读取会话运行状态、当前模型、权限预设、挂起提问与待审批详情 |
@@ -269,7 +279,7 @@ Authorization: Bearer <token>
 
 ## 会话结果与错误处理
 
-`POST /run`、`POST /sessions` 和 `POST /sessions/:id/prompt` 的 JSON 可带 `client`。工作区同名或同目录时用 ID 消歧。续聊同时提供 workspace 时会核对归属。显式权限切换未确认就会停止投递。CLI 在 JSON 不完整、流中断、缺少 done 或答复未被接收时返回非零退出码。断线请先查原会话，避免重复派发。
+`POST /run`、`POST /sessions` 和 `POST /sessions/:id/prompt` 的 JSON 可带 `client`。工作区同名时可用 ID 核对。同一目录对应多个工作区时停止。即使未提供 workspace，续聊也会核对归属。显式权限切换未确认就会停止投递。CLI 在 JSON 不完整、流中断、缺少 done 或答复未被接收时返回非零退出码。断线请先查原会话，避免重复派发。
 
 - `reason` 描述等待停止的原因。空闲时还要看 `turnReason`（例如 completed、error、aborted、blocked 或 max-tokens）和 `verified`。确认完成后仍需核对实际产物。
 - `superseded` 表示此后有其他输入或轮次，检查 history 再判断。无法核对历史、问题状态或请求 ID 时保留会话。长任务最多回查五页，每页 200 条消息。
@@ -284,6 +294,8 @@ Authorization: Bearer <token>
 ---
 
 ## 版本记录
+
+- **`v0.5.0`**　仅使用调用方当前已登记的工作区。移除工作区创建能力，新增 `workspace` 命令。同一规则覆盖 CLI 和本机接口。旧版客户端需要更新。
 
 - **`v0.4.0`**　Antigravity 和 Codex 共用现有插件与 CLI，支持独立安装技能和按会话接力。修复权限校验、工作区消歧、续聊选模、异常归档、问答状态、附件预检、流中断及体检误报。`npm test` 包含双客户端模拟与断线回归，`npm run check:syntax` 逐个检查源文件。升级后用两个客户端各自的 doctor 检查正在运行的版本。
 
@@ -301,6 +313,14 @@ Authorization: Bearer <token>
 npm run check:syntax
 npm test
 ```
+
+### v0.5.0 接手记录
+
+`bin/dsh-antigravity.mjs` 发送当前目录，`src/socket-server.js` 统一检查会话接口，`src/bridge-service.js` 解析工作区、验证会话归属。两端的规则来自 `src/skill-template.js`。
+
+`test/bridge.test.mjs` 覆盖同区接力、跨区拒绝、禁止登记、嵌套目录、符号链接和未匹配目录。`test/transport.test.mjs` 覆盖旧版插件拒绝执行。复查时运行上面的两条测试命令，再从任务目录用 `workspace --json` 确认实际匹配，无需发送测试消息。
+
+本机已在 Node 24 和 26 分别通过 17 项测试。桌面端热重载后，两端对 7 个已登记目录的只读检查均匹配，跨区查询和未登记目录均被拒绝。真实账号未收到测试任务。下次正常委派时可在侧栏核对会话所属工作区。
 
 ### v0.4.0 接手记录
 

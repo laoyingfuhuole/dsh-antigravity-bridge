@@ -1,9 +1,9 @@
-import { CLIENTS, clientLabel, sessionTitle } from "./clients.js";
+import { CLIENTS, WORKSPACE_POLICY, clientLabel, sessionTitle } from "./clients.js";
 import { inspectTurn } from "./outcome.js";
 import { randomUUID } from "node:crypto";
-import { readFile, realpath } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { resolve } from "node:path";
+import { dirname, isAbsolute, resolve } from "node:path";
 import { resolveImageParts } from "./attachments.js";
 import {
   extractAssistantReplies,
@@ -127,7 +127,7 @@ export class AntigravityBridgeService {
     this.ctx = ctx;
     this.admitting = new Set();
     this.startedAt = new Date().toISOString();
-    this.pluginVersion = config.pluginVersion ?? "0.4.0";
+    this.pluginVersion = config.pluginVersion ?? "0.5.0";
     this.transport = config.transport ?? (process.platform === "win32" ? "named-pipe" : "unix-socket");
     this.defaults = {
       provider: config.defaultProvider ?? DEFAULT_OFFICIAL_PROVIDER_CANDIDATES[0],
@@ -152,6 +152,7 @@ export class AntigravityBridgeService {
       plugin: "dsh-antigravity-bridge",
       pluginVersion: this.pluginVersion,
       clients: Object.keys(CLIENTS),
+      workspacePolicy: WORKSPACE_POLICY,
       pid: process.pid,
       platform: process.platform,
       transport: this.transport,
@@ -183,7 +184,57 @@ export class AntigravityBridgeService {
     };
   }
 
-  async resolveWorkspace(workspaceRef, options = {}) {
+  workspaceSummary(workspace) {
+    return {
+      workspaceId: String(workspace.id),
+      title: workspace.title,
+      path: resolveWorkspacePath(workspace, this.ctx.workspaceRegistry),
+    };
+  }
+
+  // Match real directory ancestors, never a title, a string prefix or the desktop host's cwd.
+  async workspaceForDirectory(cwd) {
+    if (typeof cwd !== "string" || !isAbsolute(cwd) || cwd.includes("\0")) {
+      throw new BridgeHttpError(400, "bridge/cwd-required", "An absolute caller working directory is required.");
+    }
+    let directory;
+    try {
+      directory = await realpath(cwd);
+      if (!(await stat(directory)).isDirectory()) throw new Error("not a directory");
+    } catch {
+      throw new BridgeHttpError(400, "bridge/invalid-cwd", "Caller directory is missing or unavailable.");
+    }
+    const registry = this.ctx.workspaceRegistry;
+    const roots = await Promise.all(registry.list().map(async (ws) => {
+      const path = resolveWorkspacePath(ws, registry);
+      if (!path || !isAbsolute(path)) return null;
+      // An unrelated stale registration must not prevent matching a live directory.
+      const root = await realpath(path).catch(() => null);
+      return root ? { root, ws } : null;
+    }));
+    for (let path = directory; ; path = dirname(path)) {
+      const matches = roots.filter((entry) => entry?.root === path);
+      if (matches.length > 1) {
+        throw new BridgeHttpError(409, "bridge/ambiguous-workspace",
+          `Multiple DSH workspaces share "${path}". Resolve the duplicate registration in DSH Desktop.`);
+      }
+      if (matches.length === 1) return matches[0].ws;
+      if (dirname(path) === path) break;
+    }
+    throw new BridgeHttpError(404, "bridge/workspace-not-registered",
+      `No registered DSH workspace contains "${directory}". No workspace was created.`);
+  }
+
+  async assertWorkspaceRef(workspace, ref) {
+    if (ref === undefined) return;
+    const requested = await this.resolveWorkspace(ref);
+    if (String(requested.id) !== String(workspace.id)) {
+      throw new BridgeHttpError(409, "bridge/workspace-mismatch",
+        "The requested workspace does not match the caller's current DSH workspace.");
+    }
+  }
+
+  async resolveWorkspace(workspaceRef) {
     if (typeof workspaceRef !== "string" || workspaceRef.trim().length === 0) {
       throw new BridgeHttpError(
         400,
@@ -232,10 +283,6 @@ export class AntigravityBridgeService {
       }
       const byPath = unique([...candidates, ...titles]);
       if (byPath) return byPath;
-
-      if (options.createIfMissing === true && typeof registry.create === "function") {
-        return await registry.create(normalized, options.workspaceTitle);
-      }
     }
 
     if (titles.length) return unique(titles);
@@ -421,10 +468,7 @@ export class AntigravityBridgeService {
 
   async createSession(options = {}) {
     const requestedTitle = sessionTitle(options.title, options.client);
-    const workspace = await this.resolveWorkspace(options.workspace, {
-      createIfMissing: options.createWorkspaceIfMissing === true,
-      workspaceTitle: options.workspaceTitle,
-    });
+    const workspace = await this.resolveWorkspace(options.workspace);
 
     // Validate permission preset and model BEFORE creating a session so invalid
     // options do not leave blank orphan sessions in the DSH Desktop sidebar.
@@ -956,8 +1000,6 @@ export class AntigravityBridgeService {
         reasoningEffort: options.reasoningEffort,
         permissionPreset: options.permissionPreset,
         agentPreset: options.agentPreset,
-        createWorkspaceIfMissing: options.createWorkspaceIfMissing,
-        workspaceTitle: options.workspaceTitle,
       });
       sessionId = createdInfo.sessionId;
     }
@@ -966,7 +1008,7 @@ export class AntigravityBridgeService {
       sessionId,
       {
         client: options.client,
-        workspace: createdInfo ? undefined : options.workspace,
+        workspace: createdInfo?.workspace?.workspaceId ?? options.workspace,
         mode: options.mode,
         wait: options.wait,
         timeoutMs: options.timeoutMs,

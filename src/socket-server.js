@@ -1,4 +1,4 @@
-import { CLIENTS } from "./clients.js";
+import { CLIENTS, WORKSPACE_POLICY } from "./clients.js";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { chmod, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -46,6 +46,14 @@ function beginNdjsonStream(res) {
       }
     },
   };
+}
+
+function callerDirectory(req) {
+  try {
+    return decodeURIComponent(req.headers["x-dsh-cwd"] ?? "");
+  } catch {
+    throw new BridgeHttpError(400, "bridge/invalid-cwd", "Invalid X-DSH-Cwd encoding.");
+  }
 }
 
 async function readJsonBody(req) {
@@ -209,8 +217,26 @@ export async function startBridgeSocketServer(service, options = {}) {
         return;
       }
 
+      // All session routes, including legacy requests without a client label, share this gate.
+      const workspace = await service.workspaceForDirectory(callerDirectory(req));
+      const workspaceId = String(workspace.id);
+      await service.assertWorkspaceRef(workspace, url.searchParams.get("workspace") ?? undefined);
+      const body = method === "POST" ? await readJsonBody(req) : null;
+      if (body) {
+        if (body.createWorkspaceIfMissing) {
+          throw new BridgeHttpError(403, "bridge/workspace-creation-disabled",
+            "The bridge cannot create workspaces. Use the current registered workspace.");
+        }
+        await service.assertWorkspaceRef(workspace, body.workspace);
+        body.workspace = workspaceId;
+      }
+
+      if (method === "GET" && pathname === "/workspace") {
+        sendJson(res, 200, { ok: true, workspace: service.workspaceSummary(workspace) });
+        return;
+      }
+
       if (method === "GET" && pathname === "/sessions") {
-        const workspace = url.searchParams.get("workspace") ?? undefined;
         const limit = parseIntQuery(url.searchParams.get("limit"));
         const includeArchived =
           url.searchParams.get("includeArchived") === "1" ||
@@ -218,7 +244,7 @@ export async function startBridgeSocketServer(service, options = {}) {
         sendJson(res, 200, {
           ok: true,
           ...(await service.listSessions(
-            { workspace, limit, includeArchived },
+            { workspace: workspaceId, limit, includeArchived },
             abortController.signal
           )),
         });
@@ -226,13 +252,14 @@ export async function startBridgeSocketServer(service, options = {}) {
       }
 
       if (method === "POST" && pathname === "/sessions") {
-        const body = await readJsonBody(req);
         sendJson(res, 201, { ok: true, ...(await service.createSession(body)) });
         return;
       }
 
       if (method === "POST" && pathname === "/run") {
-        const body = await readJsonBody(req);
+        if (typeof body.sessionId === "string" && body.sessionId.trim()) {
+          await service.checkSessionWorkspace(body.sessionId.trim(), workspaceId);
+        }
         const wantsStream = body.stream === true || acceptsNdjson;
         if (wantsStream) {
           ndjsonStream = beginNdjsonStream(res);
@@ -256,6 +283,7 @@ export async function startBridgeSocketServer(service, options = {}) {
       if (sessionMatch) {
         const sessionId = decodeURIComponent(sessionMatch[1]);
         const action = sessionMatch[2] ?? "";
+        await service.checkSessionWorkspace(sessionId, workspaceId);
 
         if (method === "GET" && (action === "" || action === "state")) {
           sendJson(res, 200, {
@@ -296,7 +324,6 @@ export async function startBridgeSocketServer(service, options = {}) {
         }
 
         if (method === "POST" && action === "prompt") {
-          const body = await readJsonBody(req);
           const wantsStream = body.stream === true || acceptsNdjson;
           if (wantsStream) {
             ndjsonStream = beginNdjsonStream(res);
@@ -321,7 +348,6 @@ export async function startBridgeSocketServer(service, options = {}) {
         }
 
         if (method === "POST" && action === "wait") {
-          const body = await readJsonBody(req);
           sendJson(res, 200, {
             ok: true,
             ...(await service.waitSession(sessionId, body, abortController.signal)),
@@ -335,13 +361,11 @@ export async function startBridgeSocketServer(service, options = {}) {
         }
 
         if (method === "POST" && action === "rename") {
-          const body = await readJsonBody(req);
           sendJson(res, 200, { ok: true, ...(await service.renameSession(sessionId, body.title)) });
           return;
         }
 
         if (method === "POST" && action === "archive") {
-          const body = await readJsonBody(req);
           sendJson(res, 200, {
             ok: true,
             ...(await service.archiveSession(sessionId, {
@@ -367,7 +391,6 @@ export async function startBridgeSocketServer(service, options = {}) {
         }
 
         if (method === "POST" && action === "answer") {
-          const body = await readJsonBody(req);
           sendJson(res, 200, { ok: true, ...(await service.answerQuestion(sessionId, body)) });
           return;
         }
@@ -417,6 +440,7 @@ export async function startBridgeSocketServer(service, options = {}) {
     instanceId,
     pluginVersion: service.pluginVersion,
     clients: Object.keys(CLIENTS),
+    workspacePolicy: WORKSPACE_POLICY,
     pid: process.pid,
     platform: process.platform,
     transport: paths.transport,

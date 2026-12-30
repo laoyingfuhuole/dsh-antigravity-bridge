@@ -1,3 +1,5 @@
+export const WORKSPACE_POLICY = "registered-cwd-v1";
+
 // Labels help two local orchestrators coordinate. They are not an authentication mechanism.
 export const CLIENTS = Object.freeze({ antigravity: "Antigravity", codex: "Codex" });
 

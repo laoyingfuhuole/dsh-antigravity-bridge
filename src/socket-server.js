@@ -1,3 +1,4 @@
+import { CLIENTS } from "./clients.js";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { chmod, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -415,6 +416,7 @@ export async function startBridgeSocketServer(service, options = {}) {
     version: 2,
     instanceId,
     pluginVersion: service.pluginVersion,
+    clients: Object.keys(CLIENTS),
     pid: process.pid,
     platform: process.platform,
     transport: paths.transport,

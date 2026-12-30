@@ -7,7 +7,7 @@
 
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   isNamedPipePath,
@@ -15,19 +15,19 @@ import {
   resolveDesktopProfilePackagePath,
   resolveGlobalSkillDir,
 } from "../src/paths.js";
-import { renderAntigravitySkill } from "../src/skill-template.js";
+import { clientLabel } from "../src/clients.js";
+import { renderBridgeSkill } from "../src/skill-template.js";
 
 const CLI_FILE = fileURLToPath(import.meta.url);
-const REPO_DIR = resolve(dirname(CLI_FILE), "..");
 
 function usage() {
   return `Usage: dsh-antigravity <command> [options]
 
 Commands:
   health                                 Check bridge & official model readiness
-  doctor                                 Run end-to-end diagnostics (DSH, socket, safety-net, skill)
-  install-skill [--target DIR] [--force] [--print]
-                                         Install Antigravity global SKILL.md for this bridge
+  doctor [--client codex|antigravity]    Run end-to-end diagnostics (DSH, socket, safety-net, skill)
+  install-skill [--client codex|antigravity] [--target DIR] [--force] [--print]
+                                         Install the selected client's SKILL.md (default: Antigravity)
   workspaces                             List registered DSH Desktop workspaces
   models [--provider <id>] [--all]       List available models and reasoning efforts
   sessions [--workspace <ref>] [--limit N] [--archived]
@@ -38,13 +38,13 @@ Commands:
       [--permission P] [--image PATH]... [--stream] [--auto-archive] [--async] [--timeout SEC]
       [--steer] [--stdin | <prompt...>]
                                          Run a task in a workspace (new or existing session)
-  send <sessionId> [--model M] [--effort high|max] [--image PATH]... [--stream] [--async]
+  send <sessionId> [--workspace <ref>] [--permission P] [--model M] [--effort high|max] [--image PATH]... [--stream] [--async]
        [--timeout SEC] [--steer] [--stdin | <prompt...>]
                                          Send a follow-up message to an existing session
   status <sessionId>                     Inspect live session state, pending questions & approvals
   stream <sessionId> [--after-seq N] [--timeout SEC]
                                          Stream real-time tool & message events until completion
-  wait <sessionId> [--after-seq N] [--timeout SEC]
+  wait <sessionId> [--after-seq N] [--request-id ID] [--timeout SEC]
                                          Wait until session finishes or needs input
   history <sessionId> [--limit N] [--before-seq N]
                                          Read session message history
@@ -58,6 +58,7 @@ Commands:
                                          Submit answer to a pending ask_user_question
 
 Global flags:
+  --client codex|antigravity             Label creates and prompts, or select a skill for doctor/install-skill
   --json                                 Emit raw JSON (or raw NDJSON with --stream)
   --state-file <path>                    Override bridge state.json path
   -h, --help                             Show this help
@@ -147,182 +148,89 @@ async function loadState(stateFileOverride) {
     );
   }
   const state = JSON.parse(raw);
-  if (!state?.socketPath || !state?.token) {
+  if (typeof state?.socketPath !== "string" || !state.socketPath.trim() ||
+      typeof state.token !== "string" || !state.token.trim()) {
     throw new Error(`Invalid bridge state file at ${paths.statePath}`);
   }
   return state;
 }
 
-function callBridge(state, method, path, body = undefined, timeoutMs = 310_000) {
-  return new Promise((resolvePromise, rejectPromise) => {
-    const payload = body === undefined ? null : JSON.stringify(body);
-    const req = httpRequest(
-      {
-        socketPath: state.socketPath,
-        path,
-        method,
-        headers: {
-          authorization: `Bearer ${state.token}`,
-          ...(payload !== null
-            ? {
-                "content-type": "application/json; charset=utf-8",
-                "content-length": Buffer.byteLength(payload),
-              }
-            : {}),
-        },
-        timeout: timeoutMs,
-      },
-      (res) => {
-        const chunks = [];
-        res.on("data", (chunk) => chunks.push(chunk));
-        res.on("end", () => {
-          const raw = Buffer.concat(chunks).toString("utf8");
-          let parsed;
-          try {
-            parsed = raw ? JSON.parse(raw) : {};
-          } catch {
-            parsed = { ok: false, raw };
-          }
-          if ((res.statusCode ?? 500) >= 400 || parsed.ok === false) {
-            const msg = parsed?.error?.message ?? `HTTP ${res.statusCode}`;
-            const code = parsed?.error?.code ?? `HTTP_${res.statusCode}`;
-            const err = new Error(`[${code}] ${msg}`);
-            err.response = parsed;
-            err.statusCode = res.statusCode;
-            rejectPromise(err);
-            return;
-          }
-          resolvePromise(parsed);
-        });
-      }
-    );
-
-    req.on("timeout", () => {
-      req.destroy(new Error(`Bridge request timed out after ${timeoutMs}ms`));
-    });
-    req.on("error", (error) => {
-      if (error.code === "ENOENT" || error.code === "ECONNREFUSED") {
-        rejectPromise(
-          new Error(
-            `Cannot connect to dsh-antigravity-bridge socket (${state.socketPath}). Make sure DeepSeek Harness Desktop is running and the plugin is active.`
-          )
-        );
-        return;
-      }
-      rejectPromise(error);
-    });
-
-    if (payload !== null) req.write(payload);
-    req.end();
-  });
+function callBridge(state, method, path, body, timeoutMs = 310_000) {
+  return requestBridge(state, method, path, body, timeoutMs);
 }
 
 function callBridgeStream(state, method, path, body, timeoutMs, onFrame) {
-  return new Promise((resolvePromise, rejectPromise) => {
-    const payload = body === undefined ? null : JSON.stringify(body);
-    let finalFrame = null;
-    let streamError = null;
+  return requestBridge(state, method, path, body, timeoutMs, onFrame);
+}
 
-    const req = httpRequest(
-      {
-        socketPath: state.socketPath,
-        path,
-        method,
-        headers: {
-          authorization: `Bearer ${state.token}`,
-          accept: "application/x-ndjson",
-          ...(payload !== null
-            ? {
-                "content-type": "application/json; charset=utf-8",
-                "content-length": Buffer.byteLength(payload),
-              }
-            : {}),
-        },
-        timeout: timeoutMs,
+function checkResponse(data, status) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Invalid bridge response");
+  if (status >= 400 || data.ok === false || data.accepted === false || data.type === "error") {
+    const code = data.error?.code ?? (data.accepted === false ? "bridge/not-accepted" : `HTTP_${status}`);
+    throw new Error(`[${code}] ${data.error?.message ?? "Bridge request was not accepted"}`);
+  }
+  return data;
+}
+
+async function requestBridge(state, method, path, body, timeoutMs, onFrame) {
+  const payload = body === undefined ? null : JSON.stringify(body);
+  const response = await new Promise((resolve, reject) => {
+    const req = httpRequest({
+      socketPath: state.socketPath, path, method, timeout: timeoutMs,
+      headers: {
+        authorization: `Bearer ${state.token}`,
+        ...(onFrame ? { accept: "application/x-ndjson" } : {}),
+        ...(payload === null ? {} : {
+          "content-type": "application/json; charset=utf-8",
+          "content-length": Buffer.byteLength(payload),
+        }),
       },
-      (res) => {
-        if ((res.statusCode ?? 500) >= 400) {
-          const chunks = [];
-          res.on("data", (c) => chunks.push(c));
-          res.on("end", () => {
-            const raw = Buffer.concat(chunks).toString("utf8");
-            let parsed;
-            try {
-              parsed = raw ? JSON.parse(raw) : {};
-            } catch {
-              parsed = {};
-            }
-            const msg = parsed?.error?.message ?? `HTTP ${res.statusCode}`;
-            const code = parsed?.error?.code ?? `HTTP_${res.statusCode}`;
-            rejectPromise(new Error(`[${code}] ${msg}`));
-          });
-          return;
-        }
-
-        let buffer = "";
-        res.setEncoding("utf8");
-        res.on("data", (chunk) => {
-          buffer += chunk;
-          let nl;
-          while ((nl = buffer.indexOf("\n")) !== -1) {
-            const line = buffer.slice(0, nl).trim();
-            buffer = buffer.slice(nl + 1);
-            if (!line) continue;
-            let frame;
-            try {
-              frame = JSON.parse(line);
-            } catch {
-              continue;
-            }
-            onFrame(frame);
-            if (frame.type === "done") finalFrame = frame;
-            if (frame.type === "error") {
-              streamError = new Error(
-                `[${frame.error?.code ?? "bridge/stream-error"}] ${frame.error?.message ?? "Stream failed"}`
-              );
-            }
-          }
-        });
-        res.on("end", () => {
-          const trailing = buffer.trim();
-          if (trailing) {
-            try {
-              const frame = JSON.parse(trailing);
-              onFrame(frame);
-              if (frame.type === "done") finalFrame = frame;
-              if (frame.type === "error") {
-                streamError = new Error(
-                  `[${frame.error?.code ?? "bridge/stream-error"}] ${frame.error?.message ?? "Stream failed"}`
-                );
-              }
-            } catch {
-              // Ignore malformed trailing fragment.
-            }
-          }
-          if (streamError) rejectPromise(streamError);
-          else resolvePromise(finalFrame);
-        });
-      }
-    );
-
-    req.on("timeout", () => {
-      req.destroy(new Error(`Bridge stream timed out after ${timeoutMs}ms`));
-    });
+    }, resolve);
+    req.on("timeout", () => req.destroy(new Error(`Bridge request timed out after ${timeoutMs}ms`)));
     req.on("error", (error) => {
-      if (error.code === "ENOENT" || error.code === "ECONNREFUSED") {
-        rejectPromise(
-          new Error(
-            `Cannot connect to dsh-antigravity-bridge socket (${state.socketPath}). Make sure DeepSeek Harness Desktop is running and the plugin is active.`
-          )
-        );
-        return;
-      }
-      rejectPromise(error);
+      if (["ENOENT", "ECONNREFUSED"].includes(error.code)) {
+        reject(new Error(`Cannot connect to ${state.socketPath}. Check DSH Desktop and the bridge plugin.`));
+      } else reject(error);
     });
-
-    if (payload !== null) req.write(payload);
-    req.end();
+    req.end(payload);
   });
+  const status = response.statusCode ?? 500;
+  const streaming = onFrame && status < 400;
+  let buffer = "";
+  let done = null;
+  let sessionId = body?.sessionId;
+  function frame(line) {
+    if (!line.trim()) return;
+    if (done) throw new Error("Unexpected frame after done");
+    const item = JSON.parse(line);
+    if (!item || typeof item.type !== "string") throw new Error("Invalid NDJSON event");
+    sessionId = item.sessionId ?? sessionId;
+    if (item.type === "error") onFrame(item);
+    checkResponse(item, status);
+    if (item.type === "done") done = item;
+    else onFrame(item);
+  }
+  try {
+    response.setEncoding("utf8");
+    for await (const chunk of response) {
+      buffer += chunk;
+      if (!streaming) continue;
+      let nl;
+      while ((nl = buffer.indexOf("\n")) !== -1) {
+        frame(buffer.slice(0, nl));
+        buffer = buffer.slice(nl + 1);
+      }
+    }
+    if (!response.complete) throw new Error("Incomplete HTTP response");
+    if (!streaming) return checkResponse(JSON.parse(buffer), status);
+    frame(buffer);
+    if (!done?.sessionId || !done.reason) throw new Error("Missing or invalid NDJSON done frame");
+    onFrame(done);
+    return done;
+  } catch (error) {
+    const context = sessionId ? ` (session=${sessionId})` : "";
+    throw new Error(`Bridge response failed${context}: ${error.message}`, { cause: error });
+  }
 }
 
 function parseTimeoutMs(flagValue, fallbackMs = 300_000) {
@@ -396,7 +304,7 @@ function printStreamFrame(frame, rawJson) {
     case "done": {
       const archivedTag = frame.archived === true ? " archived=true" : "";
       console.log(
-        `[session=${frame.sessionId} reason=${frame.reason} duration=${frame.durationMs ?? 0}ms${archivedTag}]`
+        `[session=${frame.sessionId} reason=${frame.reason} turn=${frame.turnReason ?? "unknown"} duration=${frame.durationMs ?? 0}ms${archivedTag}]`
       );
       if (frame.warnings?.length) {
         for (const w of frame.warnings) console.error(`warning: ${w}`);
@@ -488,11 +396,12 @@ function printHuman(command, data) {
         const archivedTag = data.archived === true ? " archived=true" : "";
         const imgs = data.imageCount ? ` images=${data.imageCount}` : "";
         console.log(
-          `[session=${data.sessionId} reason=${data.reason} duration=${data.durationMs ?? 0}ms${imgs}${archivedTag}]`
+          `[session=${data.sessionId} reason=${data.reason} turn=${data.turnReason ?? "unknown"} duration=${data.durationMs ?? 0}ms${imgs}${archivedTag}]`
         );
       } else {
-        console.log(`[session=${data.sessionId} queued beforeSeq=${data.beforeSeq}]`);
+        console.log(`[session=${data.sessionId} queued beforeSeq=${data.beforeSeq} requestId=${data.requestId}]`);
       }
+      if (command === "wait" && data.superseded) console.error("Another prompt followed this request. Check session history.");
       if (data.warnings?.length) {
         for (const w of data.warnings) console.error(`warning: ${w}`);
       }
@@ -567,8 +476,7 @@ async function runDoctor(flags) {
   let state = null;
   try {
     const st = await stat(paths.statePath);
-    const raw = await readFile(paths.statePath, "utf8");
-    state = JSON.parse(raw);
+    state = await loadState(paths.statePath);
     if (process.platform !== "win32") {
       const mode = st.mode & 0o777;
       if (mode === 0o600) {
@@ -644,20 +552,24 @@ async function runDoctor(flags) {
     }
   }
 
-  // 7. Antigravity global skill check
-  const skillPath = join(resolveGlobalSkillDir(), "SKILL.md");
+  // Check only the requested client. Existing Antigravity installs need no Codex files.
+  const client = flags.client ?? "antigravity";
+  if (health && flags.client && !health.clients?.includes(client)) {
+    addCheck("client-support", "fail", "Reload the updated bridge in DSH Desktop before using --client");
+  }
+  const skillPath = join(resolveGlobalSkillDir(process.env, client), "SKILL.md");
   try {
     const content = await readFile(skillPath, "utf8");
-    if (content.includes("dsh-antigravity.mjs")) {
-      addCheck("antigravity-skill", "pass", `Installed at ${skillPath}`);
+    if (content.includes("dsh-antigravity.mjs") && (client !== "codex" || content.includes("--client codex"))) {
+      addCheck(client + "-skill", "pass", `Installed at ${skillPath}`);
     } else {
-      addCheck("antigravity-skill", "warn", `${skillPath} exists but does not reference dsh-antigravity.mjs`);
+      addCheck(client + "-skill", "warn", `${skillPath} does not point to the expected bridge command`);
     }
   } catch {
     addCheck(
-      "antigravity-skill",
+      client + "-skill",
       "warn",
-      `Not installed at ${skillPath} (run "dsh-antigravity install-skill" to install)`
+      `Not installed at ${skillPath} (run "dsh-antigravity install-skill --client ${client}" to install)`
     );
   }
 
@@ -674,11 +586,12 @@ async function runDoctor(flags) {
 }
 
 async function runInstallSkill(flags) {
-  const targetDir = flags.target ? resolve(flags.target) : resolveGlobalSkillDir();
+  const client = flags.client ?? "antigravity";
+  const targetDir = flags.target ? resolve(flags.target) : resolveGlobalSkillDir(process.env, client);
   const targetFile = join(targetDir, "SKILL.md");
-  const content = renderAntigravitySkill({
+  const content = renderBridgeSkill({
+    client,
     cliPath: CLI_FILE,
-    repoDir: REPO_DIR,
   });
 
   if (flags.print) {
@@ -701,10 +614,11 @@ async function runInstallSkill(flags) {
   }
 
   await mkdir(targetDir, { recursive: true });
-  await writeFile(targetFile, content, "utf8");
+  await writeFile(targetFile, content, { encoding: "utf8", flag: flags.force ? "w" : "wx" });
   return {
     ok: true,
     installed: true,
+    client,
     overwritten: exists,
     skillPath: targetFile,
     cliPath: CLI_FILE,
@@ -719,6 +633,7 @@ async function main() {
     return;
   }
 
+  clientLabel(flags.client);
   // Commands that do not require an already-running bridge to start:
   if (command === "doctor") {
     const report = await runDoctor(flags);
@@ -732,11 +647,14 @@ async function main() {
     const res = await runInstallSkill(flags);
     if (flags.print) return;
     if (flags.json) console.log(JSON.stringify(res, null, 2));
-    else console.log(`Installed Antigravity skill at ${res.skillPath}`);
+    else console.log(`Installed ${clientLabel(res.client)} skill at ${res.skillPath}`);
     return;
   }
 
   const state = await loadState(flags["state-file"]);
+  if (flags.client && ["run", "create", "send"].includes(command) && !state.clients?.includes(flags.client)) {
+    throw new Error("The running bridge does not support --client yet. Reload the plugin in DSH Desktop.");
+  }
   let result;
 
   switch (command) {
@@ -772,6 +690,7 @@ async function main() {
         "POST",
         "/sessions",
         {
+          client: flags.client,
           workspace: flags.workspace,
           title: flags.title,
           provider: flags.provider,
@@ -799,6 +718,7 @@ async function main() {
       }
       const timeoutMs = parseTimeoutMs(flags.timeout, 300_000);
       const body = {
+        client: flags.client,
         workspace: flags.workspace,
         sessionId: flags.session,
         title: flags.title,
@@ -845,6 +765,8 @@ async function main() {
       }
       const timeoutMs = parseTimeoutMs(flags.timeout, 300_000);
       const body = {
+        client: flags.client,
+        workspace: flags.workspace,
         text,
         images,
         provider: flags.provider,
@@ -917,7 +839,7 @@ async function main() {
         state,
         "POST",
         `/sessions/${encodeURIComponent(sessionId)}/wait`,
-        { afterSeq, timeoutMs },
+        { afterSeq, timeoutMs, requestId: flags["request-id"] },
         timeoutMs + 15_000
       );
       break;

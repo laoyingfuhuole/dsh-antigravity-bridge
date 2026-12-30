@@ -1,76 +1,49 @@
-/**
- * Generates the global Antigravity SKILL.md for dsh-antigravity-bridge.
- */
+import { clientLabel } from "./clients.js";
 
-export function renderAntigravitySkill({ cliPath, repoDir }) {
+// Both clients call the same executable and authenticate through the same state file.
+export function renderBridgeSkill({ cliPath, client = "antigravity" }) {
+  const label = clientLabel(client);
+  const command = "dsh_bridge";
+  const quoted = "'" + cliPath.replaceAll("'", "'\\''") + "'";
   return `---
-name: dsh-antigravity-bridge
-description: >-
-  Delegate tasks to the user's local DeepSeek Harness (dsh) Desktop instance
-  inside its registered workspaces via the dsh-antigravity-bridge plugin.
-  Use when the user asks to have dsh handle a task, work inside a DSH workspace,
-  continue a DSH Desktop session, or leverage DSH plugins (such as browser
-  automation, workspace-isolated memory, literature tools, or ~/.dsh/skills/).
+name: dsh-${client}-bridge
+description: 用户要求把任务交给肥鱼、DeepSeek Harness 或 DSH 桌面端，或让 ${label} 与另一位助手接力处理 DSH 会话时使用。普通本地开发和讨论 DeepSeek 模型时跳过。
 ---
 
-# Delegate Tasks to Local DeepSeek Harness (\`dsh-antigravity-bridge\`)
+# 通过 ${label} 委派给 DeepSeek Harness
 
-This machine has \`dsh-antigravity-bridge\` installed in **DeepSeek Harness Desktop** (\`${repoDir}\`). It exposes a user-only local socket/pipe (\`~/.dsh/antigravity-bridge/state.json\`) so you can create or resume native Desktop sessions in any DSH workspace—reusing the official DeepSeek channel, installed DSH plugins, and workspace-isolated memory—while appearing live in the DSH Desktop sidebar.
+仅在用户要求委派或接力时使用。肥鱼指 DeepSeek Harness 桌面端，猫猫指 Antigravity。使用本机已注册的工作区，不复制账号、密钥或聊天库。不要向真实账号发测试消息。
 
-## CLI Entry Point
+在同一次 shell 调用中定义函数并执行需要的命令。重开 shell 时重新定义。不要打印 state.json。
 
-\`\`\`bash
-CLI="${cliPath}"
+\`\`\`sh
+${command}() { node ${quoted} --client ${client} "$@"; }
+${command} doctor --json
+${command} workspaces --json
 \`\`\`
 
-## Quick Procedure
+从工作区列表核对与用户任务对应的 ID。只有一个工作区也要确认它匹配。目标不明确时先澄清。每个独立任务新开会话，标题自动带 [${label}]。和另一位助手同时工作时分清负责的文件，不要同时改同一份内容。
 
-1. **Check health, workspaces, and live models** (especially when looking for newly released models or diagnosing connectivity):
-   \`\`\`bash
-   "$CLI" doctor
-   "$CLI" workspaces
-   "$CLI" models
-   \`\`\`
-2. **Dispatch a task in a workspace** (defaults to official \`deepseek-account/deepseek-flash\`, \`effort=high\`, \`danger-full-access\` guarded by \`cc-safety-net\`; never overwrites the user's Desktop default model):
-   - Routine work: \`--effort high\` (default)
-   - Complex reasoning / audits / architecture: \`--effort max\`
-   - Specific or newly launched official model: \`--model <model-id>\` (check \`"$CLI" models\` first)
-   - Image inputs (screenshots, diagrams, UI mocks): repeatable \`--image /abs/path/to/file.png\`
-   - Real-time tool & progress output on long tasks: \`--stream\`
-   - One-off errand that should not clutter the sidebar: \`--auto-archive\`
-   - Always pass a concise \`--title "[Antigravity] ..."\` for clarity in the DSH Desktop sidebar.
-   \`\`\`bash
-   "$CLI" run \\
-     --workspace <workspace-name-or-path> \\
-     --title "[Antigravity] Task summary" \\
-     --effort high \\
-     --stream \\
-     --timeout 300 \\
-     "Clear task instructions, deliverables, and constraints"
-   \`\`\`
-   For multi-line prompts, pipe via \`--stdin\`:
-   \`\`\`bash
-   "$CLI" run --workspace <workspace> --title "[Antigravity] Long task" --effort max --stdin <<'EOF'
-   ...
-   EOF
-   \`\`\`
-3. **Async execution, follow-ups, streaming, and sidebar hygiene**:
-   \`\`\`bash
-   "$CLI" run --workspace <workspace> --title "[Antigravity] Async task" --async --json "..."
-   "$CLI" status <sessionId> --json
-   "$CLI" stream <sessionId> --timeout 300
-   "$CLI" wait <sessionId> --after-seq <beforeSeq> --timeout 300
-   "$CLI" send <sessionId> --image /path/to/img.png "Follow-up instructions"
-   "$CLI" history <sessionId> --limit 20
-   "$CLI" archive <sessionId>
-   "$CLI" unarchive <sessionId>
-   "$CLI" pin <sessionId>
-   "$CLI" cancel <sessionId>
-   \`\`\`
-4. **Handle \`input-required\` safely**:
-   - If \`run\`, \`wait\`, or \`stream\` returns \`reason: "input-required"\`, inspect both \`pendingQuestions\` (e.g. \`ask_user_question\` / browser prompts) and \`pendingApprovals\` (e.g. \`approval/asked\` when using \`workspace-write\`).
-   - Do **not** blindly approve sensitive web prompts, logins, file uploads, or restricted commands; report details to the user first, then reply via \`"$CLI" answer <sessionId> --call-id <callId> --answers-json '[...]'\` or let the user confirm in DSH Desktop.
-5. **Verify before reporting back**:
-   - Inspect \`replyText\` and any modified files in the target workspace before summarizing results to the user.
+\`\`\`sh
+${command} run --workspace "$workspace_id" --title "$title" --permission read-only --stream --json --stdin <<'TASK'
+在这里写清分工、可读取范围、交付物与验证要求。
+TASK
+\`\`\`
+
+调研和审核用 \`read-only\`。用户要求修改项目时，限定可改的文件并使用 \`workspace-write\`。不自动提升权限。可重复传入 \`--image\` 附上任务所需的图片。需要改模型前查询 \`models --json\`。长任务可用 \`--async --json\` 替换流式参数，记录 sessionId、beforeSeq 和 requestId。
+
+接力先读状态和必要历史，核对工作区、会话和权限。沿用已确认的 sessionId，保留原题和模型。运行中的任务只有用户要求纠偏时才用 \`--steer\`。按需执行下列命令。
+
+\`\`\`sh
+${command} sessions --workspace "$workspace_id" --json
+${command} status "$session_id" --json
+${command} history "$session_id" --limit 10 --json
+${command} send "$session_id" --workspace "$workspace_id" --permission read-only --stream --json -- "$follow_up"
+${command} wait "$session_id" --after-seq "$before_seq" --request-id "$request_id" --json
+\`\`\`
+
+- 检查 reason、turnReason、verified、pendingQuestions 和 pendingApprovals，核实产物。idle 只表示空闲。若 superseded 为真或 verified 为假，先查历史，不把其他任务的回复当成本次结果。超时或断线后先查询原会话，不重复派发。
+- 遇到待审批或问题，向用户说明详情。open 由用户在桌面端处理。continued 仅按用户明确给出的回复使用 answer。不要代替用户批准操作。
+- 仅在用户希望归档的一次性任务上使用 \`--auto-archive\`。回报会话 ID 和实际完成情况。
 `;
 }

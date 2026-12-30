@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { AntigravityBridgeService } from "../src/bridge-service.js";
 import { apply } from "../index.js";
 import { detectImageMediaType, resolveImageParts } from "../src/attachments.js";
 import { isNamedPipePath, resolveBridgePaths } from "../src/paths.js";
@@ -315,6 +316,7 @@ function createMockContext() {
           const text = textPart?.text ?? "";
           const imgParts = req.content.filter((p) => p.type === "image");
 
+          agent.session.append("turn/start", { turn: 1 });
           agent.session.append("user/message", { source, content: req.content });
           emitEvent("agent/status", { agent, status: "running" });
 
@@ -322,7 +324,7 @@ function createMockContext() {
             pendingQuestionsBySession.set(req.sessionId, [
               {
                 callId: "call-q-1",
-                state: "open",
+                state: text.includes("[OPEN]") ? "open" : "continued",
                 questions: [{ id: "q1", question: "Allow upload?" }],
               },
             ]);
@@ -366,6 +368,7 @@ function createMockContext() {
             });
           }
 
+          agent.session.append("turn/end", { turn: 1, reason: { kind: "completed" } });
           emitEvent("agent/status", { agent, status: "idle" });
           return { accepted: true };
         },
@@ -1045,11 +1048,13 @@ test("DSH 0.4.x contract: Workspace environments, public SessionController, titl
       async prompt(req) {
         const agent = liveAgents.get(req.sessionId);
         const text = req.content.find((p) => p.type === "text")?.text ?? "";
+        agent.session.append("turn/start", { turn: 1 });
         agent.session.append("user/message", { source: { kind: "user", rpcId: req.requestId }, content: req.content });
         const cur = agent.model.current();
         agent.session.append("assistant/message", {
           content: [{ type: "text", text: `v04-ok effort=${cur.reasoningEffort}: ${text}` }],
         });
+        agent.session.append("turn/end", { turn: 1, reason: { kind: "completed" } });
         return { accepted: true };
       },
       cancel() {
@@ -1152,4 +1157,241 @@ test("DSH 0.4.x contract: Workspace environments, public SessionController, titl
     await dispose();
     await rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+function fixture() {
+  const mock = createMockContext();
+  const service = new AntigravityBridgeService(mock.ctx);
+  const sid = "session-existing-1";
+  const agent = mock.liveAgents.get(sid);
+  const controller = mock.ctx.sessionController;
+  const send = (options = {}) => service.runTask({ sessionId: sid, text: "mock", ...options });
+  return { mock, service, sid, agent, controller, send };
+}
+
+test("explicit permissions must be confirmed before the prompt or model selection", async () => {
+  for (const failure of ["absent", "unsupported", "throws", "ignored", "unknown"]) {
+    const { mock, agent, send, sid } = fixture();
+    const previous = agent.model.current();
+    mock.sessionPresets.set(sid, "danger-full-access");
+    const presets = agent.ctx.get("permissionPresets");
+    if (failure === "absent") agent.ctx.get = () => undefined;
+    if (failure === "unsupported") presets.names = ["workspace-write"];
+    if (failure === "throws") presets.apply = async () => { throw new Error("denied"); };
+    if (failure === "ignored") presets.apply = () => {};
+    if (failure === "unknown") delete presets.current;
+    await assert.rejects(send({ permissionPreset: "read-only", model: "deepseek-flash", provider: "deepseek-account" }),
+      { code: "bridge/permission-not-applied" });
+    assert.equal(mock.receivedPrompts.length, 0);
+    assert.deepEqual(agent.model.current(), previous);
+  }
+});
+
+test("require a unique workspace and check session ownership before any writes", async () => {
+  const { mock, service, send, sid } = fixture();
+  await assert.rejects(send({ workspace: "beta", permissionPreset: "read-only" }), { code: "bridge/workspace-mismatch" });
+  assert.equal(mock.sessionPresets.has(sid), false);
+  mock.workspaces[1].title = "Alpha";
+  mock.workspaces[1].path = mock.workspaces[0].path;
+  for (const ref of ["alpha", "ALPHA", mock.workspaces[0].path]) {
+    await assert.rejects(service.resolveWorkspace(ref), { code: "bridge/ambiguous-workspace" });
+  }
+  assert.equal(mock.receivedPrompts.length, 0);
+  assert.equal((await send({ workspace: "ws-alpha" })).accepted, true);
+});
+
+test("validate input before creating a session and keep a custom model on effort-only follow-up", async () => {
+  const { mock, service } = fixture();
+  for (const opts of [{ images: ["missing-file.png"] }, { images: "bad" }, { text: " " }]) {
+    await assert.rejects(service.runTask({ workspace: "beta", ...opts }));
+  }
+  assert.equal(mock.workspaces[1].sessionIds.length, 0);
+  const info = await service.createSession({ workspace: "beta", model: "deepseek-v4-preview", reasoningEffort: "medium" });
+  const result = await service.promptSession(info.sessionId, { text: "mock", reasoningEffort: "high" });
+  assert.deepEqual(result.model, { ...info.model, reasoningEffort: "high" });
+});
+
+test("session admission is exclusive, separate sessions and later steering stay available", async () => {
+  const { mock, controller, send, service, agent } = fixture();
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const prompt = controller.commands.prompt;
+  controller.commands.prompt = async (req, source) => {
+    if (req.sessionId === agent.id) { entered.resolve(); await release.promise; }
+    return prompt(req, source);
+  };
+  const first = send({ client: "codex" });
+  await entered.promise;
+  try {
+    await assert.rejects(send({ client: "antigravity", permissionPreset: "workspace-write" }),
+      { code: "bridge/session-busy" });
+    assert.equal((await service.runTask({ workspace: "beta", text: "other" })).accepted, true);
+  } finally {
+    release.resolve();
+  }
+  assert.equal((await first).turnReason, "completed");
+  agent.status = "running";
+  await assert.rejects(send({ permissionPreset: "read-only" }), { code: "bridge/session-busy" });
+  assert.equal((await send({ mode: "steer", wait: false })).mode, "steer");
+  assert.equal(mock.receivedPrompts.length, 3);
+});
+
+test("archive only a verified completion of this request, with no pending input", async () => {
+  for (const kind of ["completed", "error", "aborted", "blocked", "max-tokens", "continued", "other",
+    "superseded", "no-history", "no-projections", "no-turn", "cursor-changed"]) {
+    const { controller, agent, send } = fixture();
+    controller.commands.prompt = async (_req, source) => {
+      agent.session.append("turn/start", { turn: 1 });
+      agent.session.append("user/message", { source: kind === "other" ? { kind: "user", rpcId: "other" } : source });
+      agent.session.append("assistant/message", { content: "partial" });
+      if (kind !== "no-turn") agent.session.append("turn/end", {
+        turn: 1, reason: { kind: ["error", "aborted", "blocked", "max-tokens"].includes(kind) ? kind : "completed" },
+      });
+      if (kind === "superseded") {
+        agent.session.append("turn/start", { turn: 2 });
+        agent.session.append("turn/end", { turn: 2, reason: { kind: "completed" } });
+      }
+      if (kind === "cursor-changed") {
+        controller.state = async () => ({ cursor: 99, running: false });
+      }
+      return { accepted: true };
+    };
+    if (kind === "no-history") controller.events = async () => { throw new Error("no history"); };
+    if (kind === "no-projections") controller.projections = async () => { throw new Error("no projections"); };
+    if (kind === "continued") controller.projections = async () => ({
+      values: { userQuestions: { active: [{ callId: "q", state: "continued" }] } },
+    });
+    const result = await send({ autoArchive: true });
+    assert.equal(result.archived, kind === "completed", kind);
+    if (kind === "continued") assert.equal(result.pendingQuestions.length, 1);
+    if (kind === "superseded") {
+      assert.equal(result.superseded, true);
+      assert.equal(result.replyText, "");
+    }
+    if (kind === "error") assert.equal(result.turnReason, "error");
+  }
+});
+
+test("never turn an unstarted or rejected request into idle success", async () => {
+  const { controller, send } = fixture();
+  controller.commands.prompt = async () => ({ accepted: false });
+  await assert.rejects(send(), { code: "bridge/prompt-rejected" });
+  controller.commands.prompt = async () => ({ accepted: true });
+  const result = await send({ timeoutMs: 30, autoArchive: true });
+  assert.equal(result.reason, "timeout");
+  assert.equal(result.archived, false);
+  assert.ok(result.durationMs >= 25);
+});
+
+test("foreground questions go to Desktop, and a host rejection cannot appear accepted", async () => {
+  const { mock, service, sid, agent, send } = fixture();
+  await send({ text: "[ASK] [OPEN]" });
+  const answer = { callId: "call-q-1", answers: [{ id: "q1", selected: ["yes"] }] };
+  await assert.rejects(service.answerQuestion(sid, answer), { code: "bridge/question-open" });
+  assert.equal(mock.answeredCalls.length, 0);
+  await send({ text: "[ASK]" });
+  agent.ctx.get("userQuestions").answer = async () => false;
+  await assert.rejects(service.answerQuestion(sid, answer), { code: "bridge/answer-rejected" });
+});
+
+test("doctor cannot pass unrelated model providers as official", async () => {
+  const { service, mock } = fixture();
+  mock.ctx.llm.adapters = new Map([["local-only", {}]]);
+  mock.ctx.llm.listModels = async () => [{ id: "local" }];
+  assert.deepEqual((await service.health()).officialModels, []);
+  assert.equal((await service.listModels({ all: true })).models[0].provider, "local-only");
+});
+
+test("Codex and Antigravity share one socket, keep separate skills and explicitly hand off a session", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-clients-"));
+  const { mock } = fixture();
+  const dispose = await apply(mock.ctx, { runtimeDir: join(dir, "antigravity-bridge") });
+  const env = { ...process.env, HOME: dir, USERPROFILE: dir, DSH_HOME: dir };
+  const cli = async (...args) => JSON.parse((await execFileAsync(process.execPath,
+    [CLI_BIN, ...args, "--json"], { env })).stdout);
+  try {
+    const original = await cli("install-skill");
+    const before = await readFile(original.skillPath, "utf8");
+    const codex = await cli("install-skill", "--client", "codex");
+    assert.equal(codex.skillPath, join(dir, ".agents", "skills", "dsh-codex-bridge", "SKILL.md"));
+    assert.equal(await readFile(original.skillPath, "utf8"), before);
+    assert.equal(codex.cliPath, original.cliPath);
+    assert.match(await readFile(codex.skillPath, "utf8"), /--client codex/);
+    const doctor = await cli("doctor", "--client", "codex");
+    assert.ok(doctor.checks.some((c) => c.name === "codex-skill" && c.status === "pass"));
+    const [a, b] = await Promise.all(["codex", "antigravity"].map((client) =>
+      cli("run", "--client", client, "--workspace", "alpha", "--title", "Review", "--permission", "read-only", "mock")
+    ));
+    assert.notEqual(a.sessionId, b.sessionId);
+    assert.equal(a.title, "[Codex] Review");
+    assert.equal(b.title, "[Antigravity] Review");
+    assert.match(a.requestId, /^codex-/);
+    assert.match(b.requestId, /^ag-/);
+    assert.equal(a.turnReason, "completed");
+    const follow = await cli("send", "--client", "codex", b.sessionId, "--workspace", "ws-alpha", "follow-up");
+    assert.equal(follow.sessionId, b.sessionId);
+    assert.equal(follow.client, "codex");
+    const prior = await cli("wait", b.sessionId, "--after-seq", String(b.beforeSeq), "--request-id", b.requestId);
+    assert.equal(prior.superseded, true);
+    assert.equal(prior.replyText, "");
+    const latest = await cli("wait", b.sessionId, "--after-seq", String(b.beforeSeq), "--request-id", follow.requestId);
+    assert.equal(latest.verified, true);
+    assert.equal(latest.replyText, follow.replyText);
+    const unknown = await cli("wait", b.sessionId, "--request-id", "unknown");
+    assert.equal(unknown.replyText, "");
+    assert.equal(unknown.verified, false);
+    assert.equal((await cli("status", b.sessionId)).title, b.title);
+    await assert.rejects(cli("send", "--client", "codex", b.sessionId, "--workspace", "beta", "wrong"), /workspace-mismatch/);
+    await assert.rejects(cli("install-skill", "--client", "typo"), /client must be/);
+    assert.equal(mock.receivedPrompts.length, 3);
+  } finally {
+    await dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("context-only queue items do not block reconfigure, tilde paths expand, and invalid model/permission do not create orphan sessions", async () => {
+  const { mock, service, controller, sid, send } = fixture();
+
+  // 1. A placement="context" queue notice (e.g. from DSH /permission) does not block send --permission,
+  //    while a real queued user item still rejects with bridge/session-busy.
+  const baseState = controller.stateController.state.bind(controller.stateController);
+  controller.stateController.state = async (req) => ({
+    ...(await baseState(req)),
+    queue: [{ id: "ctx-1", placement: "context", content: [{ type: "text", text: "policy notice" }] }],
+  });
+  const okWithContext = await send({ permissionPreset: "read-only" });
+  assert.equal(okWithContext.accepted, true);
+  assert.equal(okWithContext.permission.preset, "read-only");
+
+  controller.stateController.state = async (req) => ({
+    ...(await baseState(req)),
+    queue: [{ id: "q-1", placement: "queued", content: [{ type: "text", text: "pending user work" }] }],
+  });
+  await assert.rejects(send({ permissionPreset: "workspace-write" }), { code: "bridge/session-busy" });
+
+  // 2. Tilde workspace path expands against homedir().
+  const homeWsPath = join(homedir(), "dsh-tilde-test-workspace");
+  mock.workspaces[1].path = homeWsPath;
+  const resolved = await service.resolveWorkspace("~/dsh-tilde-test-workspace");
+  assert.equal(resolved.id, "ws-beta");
+
+  // 3. Invalid model or invalid permission (when root permissionPresets is mounted) fails before creating a session.
+  const beforeCount = mock.workspaces[1].sessionIds.length;
+  await assert.rejects(
+    service.runTask({ workspace: "beta", model: "nonexistent-model", text: "hello" }),
+    /Unable to resolve model/
+  );
+  assert.equal(mock.workspaces[1].sessionIds.length, beforeCount);
+
+  const origGet = mock.ctx.get.bind(mock.ctx);
+  mock.ctx.get = (key) => {
+    if (key === "permissionPresets") return mock.liveAgents.get(sid).ctx.get("permissionPresets");
+    return origGet(key);
+  };
+  await assert.rejects(
+    service.runTask({ workspace: "beta", permissionPreset: "typo-preset", text: "hello" }),
+    { code: "bridge/permission-not-applied" }
+  );
+  assert.equal(mock.workspaces[1].sessionIds.length, beforeCount);
 });

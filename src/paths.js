@@ -18,13 +18,14 @@ export function resolveDesktopProfilePackagePath(env = process.env) {
   return join(resolveDshHome(env), "profiles", "desktop", "package.json");
 }
 
-export function resolveGlobalSkillDir(env = process.env) {
+export function resolveGlobalSkillDir(env = process.env, client = "antigravity") {
   const home =
     typeof env.HOME === "string" && env.HOME.trim().length > 0
       ? resolve(env.HOME.trim())
       : typeof env.USERPROFILE === "string" && env.USERPROFILE.trim().length > 0
         ? resolve(env.USERPROFILE.trim())
         : homedir();
+  if (client === "codex") return join(home, ".agents", "skills", "dsh-codex-bridge");
   return join(home, ".gemini", "config", "skills", "dsh-antigravity-bridge");
 }
 

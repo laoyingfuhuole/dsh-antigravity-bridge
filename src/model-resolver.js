@@ -45,15 +45,9 @@ export async function listAvailableModels(llm, options = {}) {
   } else if (includeAll) {
     providers = registered.length > 0 ? registered : DEFAULT_OFFICIAL_PROVIDER_CANDIDATES;
   } else {
-    const officialPresent = DEFAULT_OFFICIAL_PROVIDER_CANDIDATES.filter((p) =>
-      registered.includes(p)
-    );
-    providers =
-      officialPresent.length > 0
-        ? officialPresent
-        : registered.length > 0
-          ? registered
-          : DEFAULT_OFFICIAL_PROVIDER_CANDIDATES;
+    providers = registered.length
+      ? DEFAULT_OFFICIAL_PROVIDER_CANDIDATES.filter((p) => registered.includes(p))
+      : DEFAULT_OFFICIAL_PROVIDER_CANDIDATES;
   }
 
   const catalog = [];

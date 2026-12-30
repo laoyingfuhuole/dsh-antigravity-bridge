@@ -2,13 +2,13 @@
 
 面向 **DeepSeek Harness (DSH) 桌面端**的本机私有工作区桥接插件。
 
-它运行在正在运行的 DSH 桌面端 Host 内部，通过仅当前用户可访问的本地私有通道（macOS / Linux 使用 `0600` Unix Domain Socket，Windows 使用 Named Pipe，均强制校验随机 Bearer Token），让 **Antigravity** 或其他本机主 Agent / 自动化脚本直接在你的 DSH 工作区中发起或续聊原生对话——就像多了一位随时待命、自带全套插件与工作区记忆的本机协作员工。
+它运行在正在运行的 DSH 桌面端 Host 内部，通过仅当前用户可访问的本地私有通道（macOS / Linux 使用 `0600` Unix Domain Socket，Windows 使用 Named Pipe，均强制校验随机 Bearer Token），让 **Antigravity、Codex** 或其他本机主 Agent / 自动化脚本直接在你的 DSH 工作区中发起或续聊原生对话——就像多了一位随时待命、自带全套插件与工作区记忆的本机协作员工。
 
 ---
 
 ## 为什么需要它？
 
-如果你平时用 Antigravity 做总控、架构或综合开发，同时在 **DeepSeek Harness 桌面端**里配置了工作区隔离记忆、浏览器自动化、长上下文压缩、安全拦截锁与各类 Skills：
+如果你平时用 Antigravity 或 Codex 做总控、架构或综合开发，同时在 **DeepSeek Harness 桌面端**里配置了工作区隔离记忆、浏览器自动化、长上下文压缩、安全拦截锁与各类 Skills：
 
 - **只调裸 API**：只能文本问答，没有文件/终端工具，也用不上你在 DSH 中精心选配或开发的插件。
 - **另起独立 headless 进程**：需要重装依赖，无法复用桌面端登录态与插件运行态，新开对话也不会实时出现在桌面端侧栏。
@@ -25,7 +25,7 @@
 - **会话归档、置顶与防刷屏**：支持 `archive` / `unarchive` / `pin` / `unpin` 及 `--auto-archive`——一次性跑腿任务成功交卷后自动归档，保持桌面端侧栏清爽；若遇到超时或 `input-required` 则自动保留在侧栏方便排查。
 - **不污染桌面端默认模型 + 新模型自动发现**：委派会话默认走 DeepSeek 官方账号渠道（`deepseek-account/deepseek-flash`，思考强度默认 `high`，支持 `max`），仅作用于该对话本身，**不会修改**你桌面端的全局默认模型设置；通过 `ctx.llm` 动态读取实时模型目录，未来上线新模型无需改代码即可用 `--model` 调用。
 - **完全权限 + 安全锁与人机确认闭环**：委派会话默认使用 `danger-full-access`（免频繁弹窗），由工具层 `cc-safety-net` 拦截高危操作；支持完整透出挂起的 `ask_user_question` 与 `approval/asked` 审批详情。
-- **一键体检与一键安装 Skill**：内置 `doctor`（检查 Node、插件状态、Socket 权限、官方模型、`cc-safety-net` 安全锁、Antigravity Skill）与 `install-skill`（一行自动安装全局 `SKILL.md`）。
+- **一键体检与一键安装 Skill**：内置 `doctor`（检查 Node、插件状态、Socket 权限、官方模型、`cc-safety-net` 安全锁、所选助手的 Skill）与 `install-skill`（一行自动安装全局 `SKILL.md`）。
 - **跨平台本地通信，零网络端口暴露**：不监听任何 TCP 端口，macOS / Linux 使用 `0600` Unix Socket（自动兼容 macOS 104 字节 `sun_path` 上限），Windows 自动切换 Named Pipe，支持热重载（HMR）无损切换。
 
 ---
@@ -33,7 +33,7 @@
 ## 架构概览
 
 ```text
-Antigravity / 本机脚本
+Antigravity / Codex / 本机脚本
         │
         │  dsh-antigravity CLI（HTTP over 0600 Unix Socket / Windows Named Pipe + Bearer Token）
         ▼
@@ -68,21 +68,39 @@ dsh-antigravity-bridge（运行于 DeepSeek Harness 桌面端 Host 内）
 
 安装后，运行中的 DSH 桌面端通常会在数秒内热重载生效；若未自动加载，在桌面端重载插件或重启 DSH 即可。
 
-### 2. 一键安装 Antigravity 全局 Skill
+### 2. 让 Antigravity 和 Codex 共用桥接
+
+DSH 只安装一次插件。两端使用同一个 CLI、同一个本机通道和同一份工作区列表。原有 Antigravity 用户只需执行 Codex 的安装命令，保留已有的定制 Skill。
 
 ```bash
-node bin/dsh-antigravity.mjs install-skill
+node bin/dsh-antigravity.mjs install-skill --client codex
+node bin/dsh-antigravity.mjs install-skill --client antigravity
 ```
 
-命令会自动将配置好本机路径的 `SKILL.md` 写入 `~/.gemini/config/skills/dsh-antigravity-bridge/SKILL.md`（加 `--print` 可先预览，加 `--force` 覆盖更新）。
+- Codex 的技能入口是 `~/.agents/skills/dsh-codex-bridge/SKILL.md`，可用 `$dsh-codex-bridge` 指定。
+- Antigravity 的技能入口仍是 `~/.gemini/config/skills/dsh-antigravity-bridge/SKILL.md`。省略 `--client` 安装时沿用该位置。
+- 从同一份 `src/skill-template.js` 生成。用 `--print` 预览，`--target DIR` 指定技能目录。已有文件只在明确使用 `--force` 时覆盖。
 
-### 3. 运行一键体检
+### 3. 检查两端与接力方式
 
 ```bash
-node bin/dsh-antigravity.mjs doctor
+node bin/dsh-antigravity.mjs doctor --client codex
+node bin/dsh-antigravity.mjs doctor --client antigravity
+node bin/dsh-antigravity.mjs workspaces --json
 ```
 
-会自动检查 Node 版本、桌面端 profile、Socket/Token `0600` 权限、桥接连通性、官方模型目录、`cc-safety-net` 安全锁以及 Antigravity Skill 是否全部就绪。
+体检只读。旧版插件需要在桌面端重载后才能识别新的客户端标记。不同任务各自执行 run，指定 `--client` 时新会话标题自动带 `[Codex]` 或 `[Antigravity]`。接力前核对会话归属、权限和运行状态，使用同一个会话 ID 续聊。先确定彼此负责哪些文件。
+
+```bash
+# 环境变量 WORKSPACE_ID 和 SESSION_ID 分别取自 workspaces 及 run 的输出
+node bin/dsh-antigravity.mjs run --client antigravity --workspace "$WORKSPACE_ID" \
+  --title "文档审阅" --permission read-only --json "列出需要核对的段落。"
+node bin/dsh-antigravity.mjs status "$SESSION_ID" --json
+node bin/dsh-antigravity.mjs send "$SESSION_ID" --client codex --workspace "$WORKSPACE_ID" \
+  --permission read-only --json "按刚才的清单核对第 2 项。"
+```
+
+`client` 是协作标记，不能充当权限凭证。两端能访问同一用户授权的会话。续聊保留原题，只改思考强度时沿用会话模型。相同会话并发提交或忙时切换模型、权限会收到 409。正常的无配置变更续聊仍可入队或纠偏。
 
 ### 4. 卸载
 
@@ -165,7 +183,7 @@ EOF
 ### 异步派活、流式挂载、续聊、归档与中止
 
 ```bash
-# 异步发起，立即返回 sessionId 与 beforeSeq
+# 异步发起，立即返回 sessionId、beforeSeq 和 requestId
 node bin/dsh-antigravity.mjs run --workspace my-workspace --title "[Antigravity] 后台整理" --async --json "整理目录文件清单"
 
 # 查看运行状态、待答提问与待审批命令
@@ -174,8 +192,8 @@ node bin/dsh-antigravity.mjs status <sessionId> --json
 # 实时挂载观看某个正在执行的会话进度
 node bin/dsh-antigravity.mjs stream <sessionId> --timeout 300
 
-# 等待结束（非流式）
-node bin/dsh-antigravity.mjs wait <sessionId> --after-seq <beforeSeq> --timeout 300
+# 等待指定请求结束。若另一条消息已接手，会返回 superseded，不把后续回复归给该任务
+node bin/dsh-antigravity.mjs wait <sessionId> --after-seq <beforeSeq> --request-id <requestId> --timeout 300 --json
 
 # 在同一会话继续追问（支持 --image、--stream、--steer 纠偏）
 node bin/dsh-antigravity.mjs send <sessionId> --stream "请补充第 3 部分的细节"
@@ -191,7 +209,7 @@ node bin/dsh-antigravity.mjs unpin <sessionId>
 node bin/dsh-antigravity.mjs rename <sessionId> "[Antigravity] 已完成核对"
 node bin/dsh-antigravity.mjs cancel <sessionId>
 
-# 回复挂起的 ask_user_question（当状态为 input-required 时）
+# 回复挂起的 ask_user_question（仅 continued 可用，open 请在桌面端回答）
 node bin/dsh-antigravity.mjs answer <sessionId> \
   --call-id <callId> \
   --answers-json '[{"id":"q1","selected":["允许"]}]'
@@ -201,6 +219,7 @@ node bin/dsh-antigravity.mjs answer <sessionId> \
 
 | 参数 | 说明 | 默认值 |
 | :--- | :--- | :--- |
+| `--client <name>` | 客户端标记或安装和体检目标，可用 codex、antigravity | 兼容旧调用 |
 | `--workspace <ref>` | 目标工作区（标题 / UUID / 绝对路径） | — |
 | `--title <text>` | 设置会话标题（便于在桌面端侧栏识别） | 自动生成 |
 | `--provider <id>` | 模型渠道 ID | `deepseek-account` |
@@ -209,8 +228,9 @@ node bin/dsh-antigravity.mjs answer <sessionId> \
 | `--permission <preset>` | 本会话权限预设（`read-only` / `workspace-write` / `danger-full-access`） | `danger-full-access` |
 | `--image <path>` | 附加本地图片文件（可重复传入多张） | 无 |
 | `--stream` | 实时流式输出工具调用与事件进展（NDJSON） | 关闭 |
-| `--auto-archive` | 仅在正常 `idle` 完成后自动归档会话 | 关闭 |
+| `--auto-archive` | 仅在已验证本次轮次正常完成且没有待处理输入时自动归档 | 关闭 |
 | `--async` | 仅入队不阻塞等待结果 | 关闭（默认等待） |
+| `--request-id <id>` | `wait` 核对异步请求的 requestId，配合 `--after-seq` 使用 | 不指定时查看整个会话的结果 |
 | `--timeout <sec>` | 等待超时时间（秒） | `300` |
 | `--steer` | 以 `steer` 模式向正在运行的对话插入纠偏指令 | `queue` |
 | `--json` | 输出原始 JSON（搭配 `--stream` 输出逐行 NDJSON） | 关闭 |
@@ -236,7 +256,7 @@ Authorization: Bearer <token>
 | `POST /sessions/:id/prompt` | 向指定会话发送新消息（支持 `images` 与 `stream: true`） |
 | `GET /sessions/:id/state` | 读取会话运行状态、当前模型、权限预设、挂起提问与待审批详情 |
 | `GET /sessions/:id/stream?afterSeq=&timeoutMs=` | 实时流式推送 NDJSON 会话事件直至停止 |
-| `POST /sessions/:id/wait` | 等待会话进入 `idle`、`input-required` 或 `timeout` |
+| `POST /sessions/:id/wait` | 等待会话进入 `idle`、`input-required` 或 `timeout`。传 `afterSeq` 和 `requestId` 可限定回复归属 |
 | `GET /sessions/:id/history?limit=&beforeSeq=&throughSeq=` | 分页读取会话历史记录 |
 | `POST /sessions/:id/archive` | 归档会话（可选 `{ "stopActivity": true }`） |
 | `POST /sessions/:id/unarchive` | 取消归档 |
@@ -247,15 +267,25 @@ Authorization: Bearer <token>
 
 ---
 
+## 会话结果与错误处理
+
+`POST /run`、`POST /sessions` 和 `POST /sessions/:id/prompt` 的 JSON 可带 `client`。工作区同名或同目录时用 ID 消歧。续聊同时提供 workspace 时会核对归属。显式权限切换未确认就会停止投递。CLI 在 JSON 不完整、流中断、缺少 done 或答复未被接收时返回非零退出码。断线请先查原会话，避免重复派发。
+
+- `reason` 描述等待停止的原因。空闲时还要看 `turnReason`（例如 completed、error、aborted、blocked 或 max-tokens）和 `verified`。确认完成后仍需核对实际产物。
+- `superseded` 表示此后有其他输入或轮次，检查 history 再判断。无法核对历史、问题状态或请求 ID 时保留会话。长任务最多回查五页，每页 200 条消息。
+- `pendingQuestions` 包括仍可补答的 continued 问题。open 或审批应由用户在桌面端处理。不同宿主版本能提供的详情可能不同。
+
 ## 安全说明
 
 1. **仅本机当前用户可访问**：运行时目录权限 `0700`，Socket 与 `state.json` 权限均为 `0600`（Windows 使用当前用户命名空间下的 Named Pipe），每次启动生成随机 256-bit Bearer Token 并采用常量时间比较校验，不监听任何网络端口。
 2. **建议配合 `cc-safety-net` 使用**：委派会话默认使用 `danger-full-access` 以免频繁弹窗，强烈建议在 DSH 桌面端启用 `cc-safety-net` 拦截破坏性命令与敏感文件访问（可用 `doctor` 一键确认）；如需严格只读调研，可在单次调用传入 `--permission read-only`。
-3. **人机交互不越权**：若目标会话触发网页弹框确认、`ask_user_question` 或受限命令审批，`run` / `wait` / `stream` 会以 `reason: "input-required"` 返回完整的 `pendingQuestions` 与 `pendingApprovals` 详情（并且跳过 `--auto-archive`），交还用户确认，不会自动放行。
+3. **人机交互不越权**：若目标会话触发网页弹框确认、`ask_user_question` 或受限命令审批，`run` / `wait` / `stream` 会以 `reason: "input-required"` 返回可获取的 `pendingQuestions` 与 `pendingApprovals` 详情（并且跳过 `--auto-archive`），交还用户确认，不会自动放行。
 
 ---
 
 ## 版本记录
+
+- **`v0.4.0`**　Antigravity 和 Codex 共用现有插件与 CLI，支持独立安装技能和按会话接力。修复权限校验、工作区消歧、续聊选模、异常归档、问答状态、附件预检、流中断及体检误报。`npm test` 包含双客户端模拟与断线回归，`npm run check:syntax` 逐个检查源文件。升级后用两个客户端各自的 doctor 检查正在运行的版本。
 
 - **`v0.3.0`**：全面适配 DeepSeek Harness `0.4.x`（同时向下兼容 `0.2.x`–`0.3.x`）：扩展 `engines.dsh` 至 `>=0.2.0 <0.5.0-0`；适配新版 `Workspace` / `Environment` 主目录模型（`workspaceRegistry.environments.mainDirectory()`）与缺失目录查询容错；适配 `SessionSummary.projections.values.title` 会话标题与 `LlmModelReasoningInfo.defaultEffort` 默认思考强度；全面优先调用 `SessionController` 与 `PermissionPresetService` 公开 API。
 - **`v0.2.0`**：新增图片附件（`--image`）、NDJSON 实时流式进度（`--stream` / `stream`）、会话归档/置顶与 `--auto-archive`、待审批详情审计（`pendingApprovals`）、`doctor` 一键体检、`install-skill` 一键安装 Antigravity Skill、Windows Named Pipe 跨平台支持及三端 GitHub Actions CI。
@@ -271,6 +301,12 @@ Authorization: Bearer <token>
 npm run check:syntax
 npm test
 ```
+
+### v0.4.0 接手记录
+
+两端从 `bin/dsh-antigravity.mjs` 进入同一个插件。`src/bridge-service.js` 负责派发，`src/outcome.js` 核对请求与回合，`src/skill-template.js` 生成两端的使用说明。
+
+在 macOS 上用 Node 24 和 26 跑过测试，`test/bridge.test.mjs` 用模拟宿主覆盖双端派发与接力，`test/transport.test.mjs` 覆盖断线。桌面端热重载后，两端体检均通过。没有向真实账号发测试任务。下次实际委派时再核对侧栏标题、请求编号和接力后的回复归属。
 
 ## License
 

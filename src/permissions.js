@@ -26,7 +26,7 @@ export function locatePermissionServices(rootCtx, agent) {
   return { permissionPresets, approval };
 }
 
-export function applySessionPermissionPreset(rootCtx, agent, presetName = DEFAULT_PERMISSION_PRESET) {
+export async function applySessionPermissionPreset(rootCtx, agent, presetName = DEFAULT_PERMISSION_PRESET) {
   if (!presetName) {
     return { applied: false, reason: "no-preset-requested" };
   }
@@ -51,24 +51,28 @@ export function applySessionPermissionPreset(rootCtx, agent, presetName = DEFAUL
   }
 
   try {
-    if (typeof permissionPresets.apply === "function" && approval && typeof approval.setPolicy === "function") {
-      permissionPresets.apply(agent.session, presetName, (policy) => {
-        approval.setPolicy(agent, policy);
-      });
-    } else if (typeof permissionPresets.setPreset === "function") {
-      permissionPresets.setPreset({
+    let result;
+    if (typeof permissionPresets.setPreset === "function") {
+      result = await permissionPresets.setPreset({
         sessionId: agent.id ?? agent.session?.id,
         preset: presetName,
       });
+    } else if (typeof permissionPresets.apply === "function" && typeof approval?.setPolicy === "function") {
+      result = await permissionPresets.apply(agent.session, presetName, (policy) => {
+        approval.setPolicy(agent, policy);
+      });
     } else if (typeof permissionPresets.set === "function") {
-      permissionPresets.set(agent.session, presetName);
+      result = await permissionPresets.set(agent.session, presetName);
     } else {
-      return {
-        applied: false,
-        requested: presetName,
-        reason: "permissionPresets exposes none of apply(), setPreset(), or set()",
-      };
+      throw new Error("permissionPresets exposes no usable setter");
     }
+    const current = typeof permissionPresets.current === "function"
+      ? await permissionPresets.current(agent.session)
+      : result?.currentValue;
+    if (current !== presetName) {
+      throw new Error(`Requested "${presetName}", got "${current ?? "unverified"}"`);
+    }
+    return { applied: true, preset: current, available };
   } catch (error) {
     return {
       applied: false,
@@ -77,13 +81,4 @@ export function applySessionPermissionPreset(rootCtx, agent, presetName = DEFAUL
       reason: error instanceof Error ? error.message : String(error),
     };
   }
-
-  const current =
-    typeof permissionPresets.current === "function" ? permissionPresets.current(agent.session) : presetName;
-
-  return {
-    applied: true,
-    preset: current,
-    available,
-  };
 }

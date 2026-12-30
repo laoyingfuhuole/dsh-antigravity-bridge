@@ -1,5 +1,8 @@
+import { CLIENTS, clientLabel, sessionTitle } from "./clients.js";
+import { inspectTurn } from "./outcome.js";
 import { randomUUID } from "node:crypto";
 import { readFile, realpath } from "node:fs/promises";
+import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { resolveImageParts } from "./attachments.js";
 import {
@@ -47,13 +50,25 @@ function softGet(ctxLike, key) {
   return ctxLike[key];
 }
 
+function expandHome(inputPath) {
+  if (inputPath === "~") return homedir();
+  if (inputPath.startsWith("~/") || inputPath.startsWith("~\\")) {
+    return resolve(homedir(), inputPath.slice(2));
+  }
+  return inputPath;
+}
+
 async function canonicalizePath(inputPath) {
-  const abs = resolve(inputPath);
+  const abs = resolve(expandHome(inputPath));
   try {
     return await realpath(abs);
   } catch {
     return abs;
   }
+}
+
+function hasPendingWorkQueue(queue) {
+  return Array.isArray(queue) && queue.some((item) => item?.placement !== "context");
 }
 
 function sleep(ms, signal) {
@@ -110,8 +125,9 @@ async function detectSafetyNetEnabled(ctx) {
 export class AntigravityBridgeService {
   constructor(ctx, config = {}) {
     this.ctx = ctx;
+    this.admitting = new Set();
     this.startedAt = new Date().toISOString();
-    this.pluginVersion = config.pluginVersion ?? "0.3.0";
+    this.pluginVersion = config.pluginVersion ?? "0.4.0";
     this.transport = config.transport ?? (process.platform === "win32" ? "named-pipe" : "unix-socket");
     this.defaults = {
       provider: config.defaultProvider ?? DEFAULT_OFFICIAL_PROVIDER_CANDIDATES[0],
@@ -135,6 +151,7 @@ export class AntigravityBridgeService {
       ok: true,
       plugin: "dsh-antigravity-bridge",
       pluginVersion: this.pluginVersion,
+      clients: Object.keys(CLIENTS),
       pid: process.pid,
       platform: process.platform,
       transport: this.transport,
@@ -183,43 +200,37 @@ export class AntigravityBridgeService {
     const byId = workspaces.find((ws) => String(ws.id) === query);
     if (byId) return byId;
 
-    // 2. Exact title match (case-sensitive then case-insensitive)
-    const byExactTitle = workspaces.find((ws) => ws.title === query);
-    if (byExactTitle) return byExactTitle;
-
+    const unique = (candidates) => {
+      const distinct = [...new Map(candidates.map((ws) => [String(ws.id), ws])).values()];
+      if (distinct.length > 1) {
+        throw new BridgeHttpError(409, "bridge/ambiguous-workspace",
+          `Multiple workspaces match "${query}". Pass a workspace ID: ${distinct.map(w => w.id).join(", ")}`,
+          { workspaces: distinct.map((ws) => ({ id: String(ws.id), title: ws.title, path: resolveWorkspacePath(ws, registry) })) });
+      }
+      return distinct[0];
+    };
     const lower = query.toLowerCase();
-    const byLowerTitle = workspaces.find((ws) => String(ws.title ?? "").toLowerCase() === lower);
-    if (byLowerTitle) return byLowerTitle;
+    const titles = workspaces.filter((ws) => String(ws.title ?? "").toLowerCase() === lower);
 
-    // 3. Canonical path match
-    if (
-      query.startsWith("/") ||
-      query.startsWith("~") ||
-      query.includes("/") ||
-      query.includes("\\") ||
-      /^[a-zA-Z]:/.test(query)
-    ) {
+    if (query.startsWith("~") || query.includes("/") || query.includes("\\") || /^[a-zA-Z]:/.test(query)) {
       const normalized = await canonicalizePath(query);
-      if (typeof registry.resolveByPath === "function") {
-        try {
-          const resolved = await registry.resolveByPath(normalized);
-          if (resolved) return resolved;
-        } catch {
-          // DSH 0.4+ rejects during realpath when the directory does not exist yet.
-        }
-      }
-      if (typeof registry.findByMainDirectory === "function") {
-        try {
-          const matches = await registry.findByMainDirectory(normalized);
-          if (Array.isArray(matches) && matches.length > 0) return matches[0];
-        } catch {
-          // Ignore missing directory lookup errors and fall back to registered list scan.
-        }
-      }
-      const byPath = workspaces.find((ws) => {
-        const wsPath = resolveWorkspacePath(ws, registry);
-        return wsPath === normalized || wsPath === query;
+      const candidates = workspaces.filter((ws) => {
+        const path = resolveWorkspacePath(ws, registry);
+        return path === normalized || path === query;
       });
+      try {
+        if (typeof registry.findByMainDirectory === "function") {
+          const matches = await registry.findByMainDirectory(normalized);
+          if (Array.isArray(matches)) candidates.push(...matches);
+        } else if (typeof registry.resolveByPath === "function") {
+          const resolved = await registry.resolveByPath(normalized);
+          if (resolved) candidates.push(resolved);
+        }
+      } catch (error) {
+        // DSH can reject a registered directory that currently does not exist.
+        if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR" && !candidates.length) throw error;
+      }
+      const byPath = unique([...candidates, ...titles]);
       if (byPath) return byPath;
 
       if (options.createIfMissing === true && typeof registry.create === "function") {
@@ -227,6 +238,7 @@ export class AntigravityBridgeService {
       }
     }
 
+    if (titles.length) return unique(titles);
     const known = workspaces
       .map((ws) => `${ws.title} (${resolveWorkspacePath(ws, registry) ?? "unknown"})`)
       .join(", ");
@@ -243,6 +255,19 @@ export class AntigravityBridgeService {
         })),
       }
     );
+  }
+
+  async checkSessionWorkspace(sessionId, ref) {
+    if (ref === undefined) return;
+    const workspace = await this.resolveWorkspace(ref);
+    const registry = this.ctx.workspaceRegistry;
+    const owner = await registry.resolveBySession?.(sessionId);
+    const belongs = owner ? String(owner.id) === String(workspace.id)
+      : workspace.sessionIds?.some((id) => String(id) === sessionId);
+    if (!belongs) {
+      throw new BridgeHttpError(409, "bridge/workspace-mismatch",
+        `Session "${sessionId}" does not belong to workspace "${workspace.id}"`);
+    }
   }
 
   async listModels(options = {}) {
@@ -335,7 +360,7 @@ export class AntigravityBridgeService {
     return agent;
   }
 
-  async configureAgentSession(agent, options = {}, isNewSession = false) {
+  async configureAgentSession(agent, options = {}, isNewSession = false, preResolvedModel = null) {
     const warnings = [];
     let appliedModel = null;
     let appliedPermission = null;
@@ -347,20 +372,25 @@ export class AntigravityBridgeService {
       options.reasoningEffort !== undefined;
 
     if (shouldApplyModel) {
-      const resolved = await resolveOfficialModelSelection(
-        this.ctx.llm,
-        {
-          provider: options.provider,
-          model: options.model,
-          reasoningEffort: options.reasoningEffort,
-        },
-        this.defaults
-      );
+      let resolved = preResolvedModel;
+      if (!resolved) {
+        const current = isNewSession ? null : agent.model?.current?.();
+        const provider = options.provider ?? current?.provider;
+        const model = options.model ?? current?.model;
+        const sameModel = current && current.provider === provider && current.model === model;
+        resolved = await resolveOfficialModelSelection(
+          this.ctx.llm,
+          {
+            provider,
+            model,
+            reasoningEffort: options.reasoningEffort === undefined && sameModel
+              ? current.reasoningEffort : options.reasoningEffort,
+          },
+          this.defaults
+        );
+      }
       if (resolved.warning) warnings.push(resolved.warning);
 
-      // Select model directly on this session's AgentModel so we NEVER mutate
-      // the user's Desktop default model selection (ctx.agentDefaultModel).
-      agent.model.select(resolved.selection);
       appliedModel = resolved.selection;
     } else if (typeof agent.model?.current === "function") {
       appliedModel = agent.model.current() ?? null;
@@ -368,10 +398,11 @@ export class AntigravityBridgeService {
 
     const shouldApplyPermission = isNewSession || options.permissionPreset !== undefined;
     if (shouldApplyPermission) {
-      const preset = options.permissionPreset ?? this.defaults.permissionPreset;
-      const permResult = applySessionPermissionPreset(this.ctx, agent, preset);
-      if (!permResult.applied && permResult.reason) {
-        warnings.push(`permissionPreset: ${permResult.reason}`);
+      const preset = options.permissionPreset === undefined ? this.defaults.permissionPreset : options.permissionPreset;
+      const permResult = await applySessionPermissionPreset(this.ctx, agent, preset);
+      if (!permResult.applied) {
+        throw new BridgeHttpError(409, "bridge/permission-not-applied",
+          `Permission preset was not confirmed: ${permResult.reason}`, { sessionId: agent.id, ...permResult });
       }
       appliedPermission = permResult;
     } else {
@@ -379,19 +410,59 @@ export class AntigravityBridgeService {
       if (permissionPresets && typeof permissionPresets.current === "function") {
         appliedPermission = {
           applied: false,
-          preset: permissionPresets.current(agent.session),
+          preset: await permissionPresets.current(agent.session),
         };
       }
     }
 
+    if (shouldApplyModel) await agent.model.select(appliedModel);
     return { appliedModel, appliedPermission, warnings };
   }
 
   async createSession(options = {}) {
+    const requestedTitle = sessionTitle(options.title, options.client);
     const workspace = await this.resolveWorkspace(options.workspace, {
       createIfMissing: options.createWorkspaceIfMissing === true,
       workspaceTitle: options.workspaceTitle,
     });
+
+    // Validate permission preset and model BEFORE creating a session so invalid
+    // options do not leave blank orphan sessions in the DSH Desktop sidebar.
+    const requestedPreset =
+      options.permissionPreset === undefined ? this.defaults.permissionPreset : options.permissionPreset;
+    if (!requestedPreset) {
+      throw new BridgeHttpError(
+        409,
+        "bridge/permission-not-applied",
+        "Permission preset was not confirmed: no-preset-requested",
+        { requested: requestedPreset }
+      );
+    }
+    const { permissionPresets: rootPermissionPresets } = locatePermissionServices(this.ctx, null);
+    if (
+      rootPermissionPresets &&
+      Array.isArray(rootPermissionPresets.names) &&
+      rootPermissionPresets.names.length > 0 &&
+      !rootPermissionPresets.names.includes(requestedPreset)
+    ) {
+      const available = [...rootPermissionPresets.names];
+      throw new BridgeHttpError(
+        409,
+        "bridge/permission-not-applied",
+        `Permission preset was not confirmed: preset "${requestedPreset}" is not configured (available: ${available.join(", ")})`,
+        { requested: requestedPreset, available }
+      );
+    }
+
+    const preResolvedModel = await resolveOfficialModelSelection(
+      this.ctx.llm,
+      {
+        provider: options.provider,
+        model: options.model,
+        reasoningEffort: options.reasoningEffort,
+      },
+      this.defaults
+    );
 
     const controller = this.ctx.sessionController;
     const createRequest = {
@@ -409,21 +480,22 @@ export class AntigravityBridgeService {
     const { appliedModel, appliedPermission, warnings } = await this.configureAgentSession(
       agent,
       options,
-      true
+      true,
+      preResolvedModel
     );
 
     let title = null;
-    if (typeof options.title === "string" && options.title.trim().length > 0) {
+    if (requestedTitle) {
       try {
         const renameRequest = {
           sessionId,
-          title: options.title.trim(),
+          title: requestedTitle,
         };
         const renamed =
           typeof controller.rename === "function"
             ? await controller.rename(renameRequest)
             : await controller.commands.rename(renameRequest);
-        title = renamed?.title ?? options.title.trim();
+        title = renamed?.title ?? requestedTitle;
       } catch (error) {
         warnings.push(
           `rename failed: ${error instanceof Error ? error.message : String(error)}`
@@ -433,6 +505,7 @@ export class AntigravityBridgeService {
 
     return {
       sessionId,
+      client: options.client,
       agentPreset: created.agentPreset ?? null,
       title,
       workspace: serializeWorkspace(workspace, this.ctx.workspaceRegistry),
@@ -442,18 +515,59 @@ export class AntigravityBridgeService {
     };
   }
 
-  async readPendingApprovals(sessionId, signal) {
+  async readEvents(sessionId, options, signal) {
+    const controller = this.ctx.sessionController;
+    const req = { address: { kind: "session", sessionId }, ...options };
+    return typeof controller.events === "function"
+      ? controller.events(req, signal)
+      : controller.historyController.events(req, signal);
+  }
+
+  async readProjections(sessionId, signal) {
+    const controller = this.ctx.sessionController;
+    return typeof controller.projections === "function"
+      ? controller.projections({ sessionId }, signal)
+      : controller.historyController.projections({ sessionId }, signal);
+  }
+
+  async inspectStop(sessionId, state, afterSeq, requestId, signal) {
+    // Fail closed for archival when the host cannot supply a complete snapshot.
+    const result = { pendingQuestions: [], pendingApprovals: [], turnReason: null, verified: false };
     try {
-      const controller = this.ctx.sessionController;
-      const req = { address: { kind: "session", sessionId }, maxMessages: 80 };
-      const page =
-        typeof controller.events === "function"
-          ? await controller.events(req, signal)
-          : await controller.historyController.events(req, signal);
-      return extractPendingApprovals(page?.records ?? []);
-    } catch {
-      return [];
+      const projections = await this.readProjections(sessionId, signal).catch((error) => {
+        signal.throwIfAborted();
+        result.inspectionError = error.message;
+        return null;
+      });
+      result.pendingQuestions = extractPendingQuestions(projections);
+      const records = [];
+      let beforeSeq;
+      const throughSeq = state.cursor;
+      for (let page = 0; page < 5; page++) {
+        const history = await this.readEvents(sessionId, {
+          maxMessages: 200, throughSeq, ...(beforeSeq === undefined ? {} : { beforeSeq }),
+        }, signal);
+        const batch = history.records;
+        if (!Array.isArray(batch)) break;
+        records.unshift(...batch);
+        const oldest = batch[0]?.event?.seq ?? batch[0]?.seq;
+        const turn = inspectTurn(records, afterSeq, requestId);
+        result.turnReason = turn.turnReason;
+        result.superseded = turn.superseded;
+        result.requestSeq = turn.requestSeq;
+        if (turn.matched || !history.hasMore || !Number.isInteger(oldest) ||
+            oldest <= afterSeq + 1 || oldest >= beforeSeq) break;
+        beforeSeq = oldest;
+      }
+      result.pendingApprovals = extractPendingApprovals(records);
+      result.verified = !!projections?.values && result.turnReason !== null &&
+        !result.superseded && !state.running && !hasPendingWorkQueue(state.queue) && !state.pendingInput?.length &&
+        !result.pendingQuestions.length && !result.pendingApprovals.length;
+    } catch (error) {
+      signal.throwIfAborted();
+      result.inspectionError = error instanceof Error ? error.message : String(error);
     }
+    return result;
   }
 
   subscribeSessionEvents(sessionId, afterSeq, emit) {
@@ -518,15 +632,7 @@ export class AntigravityBridgeService {
       typeof controller.state === "function"
         ? await controller.state({ sessionId }, signal)
         : await controller.stateController.state({ sessionId }, signal);
-    let projections = null;
-    try {
-      projections =
-        typeof controller.projections === "function"
-          ? await controller.projections({ sessionId }, signal)
-          : await controller.historyController.projections({ sessionId }, signal);
-    } catch {
-      projections = null;
-    }
+    const projections = await this.readProjections(sessionId, signal).catch(() => null);
 
     const liveAgent = this.ctx.agents.get(sessionId);
     const currentModel =
@@ -537,7 +643,7 @@ export class AntigravityBridgeService {
       const { permissionPresets } = locatePermissionServices(this.ctx, liveAgent);
       if (permissionPresets && typeof permissionPresets.current === "function") {
         try {
-          permissionPreset = permissionPresets.current(liveAgent.session);
+          permissionPreset = await permissionPresets.current(liveAgent.session);
         } catch {
           permissionPreset = null;
         }
@@ -557,7 +663,9 @@ export class AntigravityBridgeService {
     const archived = (registry.archivedSessionIds ?? []).includes(sessionId);
     const pinned = (registry.pinnedSessionIds ?? []).includes(sessionId);
     const pendingQuestions = extractPendingQuestions(projections);
-    const pendingApprovals = await this.readPendingApprovals(sessionId, signal);
+    const page = await this.readEvents(sessionId, { maxMessages: 80 }, signal).catch(() => null);
+    signal.throwIfAborted();
+    const pendingApprovals = extractPendingApprovals(page?.records ?? []);
 
     return {
       sessionId,
@@ -592,6 +700,9 @@ export class AntigravityBridgeService {
     const afterSeq =
       Number.isInteger(options.afterSeq) && options.afterSeq >= -1 ? options.afterSeq : -1;
 
+    if (options.requestId !== undefined && (typeof options.requestId !== "string" || !options.requestId.trim())) {
+      throw new BridgeHttpError(400, "bridge/invalid-request-id", "requestId must be a nonempty string");
+    }
     const startedAt = Date.now();
     const waitRequest = {
       sessionId,
@@ -604,26 +715,18 @@ export class AntigravityBridgeService {
         ? await controller.wait(waitRequest, signal)
         : await controller.stateController.wait(waitRequest, signal);
 
-    const extracted = extractAssistantReplies(waitResult.output);
+    const inspection = waitResult.reason === "timeout" && !waitResult.state?.pendingInput?.length
+      ? { pendingQuestions: [], pendingApprovals: [], turnReason: null, verified: false }
+      : await this.inspectStop(sessionId, waitResult.state, afterSeq, options.requestId, signal);
 
-    let pendingQuestions = [];
-    let pendingApprovals = [];
-    if (
-      waitResult.reason === "input-required" ||
-      (Array.isArray(waitResult.state?.pendingInput) && waitResult.state.pendingInput.length > 0)
-    ) {
-      try {
-        const projections =
-          typeof controller.projections === "function"
-            ? await controller.projections({ sessionId }, signal)
-            : await controller.historyController.projections({ sessionId }, signal);
-        pendingQuestions = extractPendingQuestions(projections);
-      } catch {
-        pendingQuestions = [];
-      }
-      pendingApprovals = await this.readPendingApprovals(sessionId, signal);
+    // A queued prompt may follow another client's answer. Keep only replies to this request.
+    let output = waitResult.output;
+    if (options.requestId !== undefined) {
+      const records = inspection.superseded || !Number.isInteger(inspection.requestSeq)
+        ? [] : (output?.records ?? []).filter((record) => (record.event ?? record).seq > inspection.requestSeq);
+      output = { ...output, records };
     }
-
+    const extracted = extractAssistantReplies(output);
     return {
       sessionId,
       reason: waitResult.reason,
@@ -633,8 +736,7 @@ export class AntigravityBridgeService {
       allAssistantText: extracted.allAssistantText,
       messages: extracted.messages,
       truncated: extracted.truncated,
-      pendingQuestions,
-      pendingApprovals,
+      ...inspection,
     };
   }
 
@@ -675,7 +777,10 @@ export class AntigravityBridgeService {
     }
   }
 
-  async promptSession(sessionId, options = {}, signal = new AbortController().signal) {
+  async prepareContent(options) {
+    if (options.images !== undefined && !Array.isArray(options.images)) {
+      throw new BridgeHttpError(400, "bridge/invalid-image", "images must be an array");
+    }
     const text = typeof options.text === "string" ? options.text : "";
     let imageParts = [];
     if (Array.isArray(options.images) && options.images.length > 0) {
@@ -698,52 +803,65 @@ export class AntigravityBridgeService {
       );
     }
 
-    const content = [
+    return [
       ...(text.trim().length > 0 ? [{ type: "text", text }] : []),
       ...imageParts,
     ];
+  }
 
+  async promptSession(sessionId, options = {}, signal = new AbortController().signal, preparedContent, createdInfo) {
+    clientLabel(options.client);
+    await this.checkSessionWorkspace(sessionId, options.workspace);
+    const content = preparedContent ?? await this.prepareContent(options);
+    const imageCount = content.filter((part) => part.type === "image").length;
     const controller = this.ctx.sessionController;
-    const agent = await this.resolveLiveAgent(sessionId);
-
-    const { appliedModel, appliedPermission, warnings } = await this.configureAgentSession(
-      agent,
-      options,
-      false
-    );
-
-    const preState =
-      typeof controller.state === "function"
-        ? await controller.state({ sessionId }, signal)
-        : await controller.stateController.state({ sessionId }, signal);
-    const beforeSeq = preState.cursor;
-
     const requestId =
       typeof options.requestId === "string" && options.requestId.trim().length > 0
         ? options.requestId.trim()
-        : `ag-${randomUUID()}`;
+        : `${options.client === "codex" ? "codex" : "ag"}-${randomUUID()}`;
     const mode = options.mode === "steer" ? "steer" : "queue";
 
     const shouldWait = options.wait !== false;
-    const unsubscribe =
-      shouldWait && typeof options.onEvent === "function"
-        ? this.subscribeSessionEvents(sessionId, beforeSeq, options.onEvent)
-        : () => {};
-
+    if (this.admitting.has(sessionId)) {
+      throw new BridgeHttpError(409, "bridge/session-busy", "Another request is being admitted to this session");
+    }
+    this.admitting.add(sessionId);
+    let unsubscribe = () => {};
+    let beforeSeq, appliedModel, appliedPermission, warnings, ack;
     try {
-      const promptRequest = {
-        sessionId,
-        requestId,
-        content,
-        mode,
-      };
-      const ack =
-        typeof controller.prompt === "function"
+      try {
+        const agent = await this.resolveLiveAgent(sessionId);
+        const preState = typeof controller.state === "function"
+          ? await controller.state({ sessionId }, signal)
+          : await controller.stateController.state({ sessionId }, signal);
+        const reconfigure = ["permissionPreset", "model", "provider", "reasoningEffort"]
+          .some((key) => options[key] !== undefined);
+        if (reconfigure && (preState.running || hasPendingWorkQueue(preState.queue) || preState.pendingInput?.length)) {
+          throw new BridgeHttpError(409, "bridge/session-busy",
+            "Cannot change the model or permission preset while this session has unfinished work");
+        }
+        ({ appliedModel, appliedPermission, warnings } = await this.configureAgentSession(agent, options));
+        if (createdInfo?.permission?.applied && appliedPermission?.preset !== undefined &&
+            appliedPermission.preset !== createdInfo.permission.preset) {
+          throw new BridgeHttpError(409, "bridge/permission-not-applied",
+            "Permission changed after session creation", { sessionId });
+        }
+        beforeSeq = reconfigure ? agent.session?.seq - 1 : preState.cursor;
+        if (!Number.isInteger(beforeSeq)) beforeSeq = preState.cursor;
+        if (shouldWait && typeof options.onEvent === "function") {
+          unsubscribe = this.subscribeSessionEvents(sessionId, beforeSeq, options.onEvent);
+        }
+        signal.throwIfAborted();
+        const promptRequest = { sessionId, requestId, content, mode };
+        ack = typeof controller.prompt === "function"
           ? await controller.prompt(promptRequest, signal)
-          : await controller.commands.prompt(promptRequest, {
-              kind: "user",
-              rpcId: requestId,
-            });
+          : await controller.commands.prompt(promptRequest, { kind: "user", rpcId: requestId });
+        if (ack?.accepted === false) {
+          throw new BridgeHttpError(409, "bridge/prompt-rejected", "DSH did not accept the prompt");
+        }
+      } finally {
+        this.admitting.delete(sessionId);
+      }
 
       if (typeof options.onEvent === "function") {
         options.onEvent({
@@ -752,7 +870,8 @@ export class AntigravityBridgeService {
           requestId,
           beforeSeq,
           mode,
-          imageCount: imageParts.length,
+          imageCount,
+          client: options.client,
           model: appliedModel,
           permission: appliedPermission,
           warnings: warnings.length > 0 ? warnings : undefined,
@@ -766,7 +885,8 @@ export class AntigravityBridgeService {
           requestId,
           beforeSeq,
           mode,
-          imageCount: imageParts.length,
+          imageCount,
+          client: options.client,
           model: appliedModel,
           permission: appliedPermission,
           warnings: warnings.length > 0 ? warnings : undefined,
@@ -777,38 +897,36 @@ export class AntigravityBridgeService {
         Number.isInteger(options.timeoutMs) && options.timeoutMs > 0
           ? Math.min(options.timeoutMs, 3_600_000)
           : 300_000;
-      const deadlineMs = Date.now() + totalTimeoutMs;
-
-      // Guard against the tiny microtask gap between prompt admission and turn start.
+      const started = Date.now();
+      const deadlineMs = started + totalTimeoutMs;
       let result;
-      for (let attempt = 0; attempt < 15; attempt++) {
-        const remainingMs = Math.max(1000, deadlineMs - Date.now());
-        result = await this.waitSession(
-          sessionId,
-          {
-            afterSeq: beforeSeq,
-            timeoutMs: remainingMs,
-            maxMessages: options.maxMessages,
-          },
-          signal
-        );
-
-        const hasWorkQueuedOrUnstarted =
-          result.reason === "idle" &&
-          result.messages.length === 0 &&
-          result.state.cursor <= beforeSeq &&
-          Date.now() < deadlineMs;
-
-        if (!hasWorkQueuedOrUnstarted) break;
-        await sleep(50, signal);
+      for (;;) {
+        result = await this.waitSession(sessionId, {
+          afterSeq: beforeSeq,
+          requestId,
+          timeoutMs: Math.max(1, deadlineMs - Date.now()),
+          maxMessages: options.maxMessages,
+        }, signal);
+        if (result.reason !== "idle" || result.messages.length || result.state.cursor > beforeSeq ||
+            result.pendingQuestions.length || result.pendingApprovals.length) break;
+        const remaining = deadlineMs - Date.now();
+        if (remaining <= 0) {
+          result.reason = "timeout";
+          break;
+        }
+        await sleep(Math.min(100, remaining), signal);
       }
+      result.durationMs = Date.now() - started;
+      if (result.superseded) warnings.push("Another prompt followed this request. Check history before attributing replies.");
+      if (result.inspectionError) warnings.push("Could not verify the turn: " + result.inspectionError);
 
       return {
         ...result,
         accepted: Boolean(ack?.accepted ?? true),
         requestId,
         beforeSeq,
-        imageCount: imageParts.length,
+        imageCount,
+        client: options.client,
         model: appliedModel,
         permission: appliedPermission,
         warnings: warnings.length > 0 ? warnings : undefined,
@@ -823,10 +941,14 @@ export class AntigravityBridgeService {
       typeof options.sessionId === "string" && options.sessionId.trim().length > 0
         ? options.sessionId.trim()
         : null;
+    clientLabel(options.client);
+    const content = await this.prepareContent(options);
+    signal.throwIfAborted();
     let createdInfo = null;
 
     if (!sessionId) {
       createdInfo = await this.createSession({
+        client: options.client,
         workspace: options.workspace,
         title: options.title,
         provider: options.provider,
@@ -843,8 +965,8 @@ export class AntigravityBridgeService {
     const promptResult = await this.promptSession(
       sessionId,
       {
-        text: options.text,
-        images: options.images,
+        client: options.client,
+        workspace: createdInfo ? undefined : options.workspace,
         mode: options.mode,
         wait: options.wait,
         timeoutMs: options.timeoutMs,
@@ -861,7 +983,9 @@ export class AntigravityBridgeService {
               permissionPreset: options.permissionPreset,
             }),
       },
-      signal
+      signal,
+      content,
+      createdInfo
     );
 
     const warnings = [...(createdInfo?.warnings ?? []), ...(promptResult.warnings ?? [])];
@@ -871,10 +995,19 @@ export class AntigravityBridgeService {
     if (options.autoArchive === true && options.wait !== false) {
       const cleanCompletion =
         promptResult.reason === "idle" &&
+        promptResult.verified && promptResult.turnReason === "completed" &&
         (promptResult.pendingQuestions?.length ?? 0) === 0 &&
         (promptResult.pendingApprovals?.length ?? 0) === 0;
       if (cleanCompletion) {
         try {
+          const controller = this.ctx.sessionController;
+          const current = typeof controller.state === "function"
+            ? await controller.state({ sessionId }, signal)
+            : await controller.stateController.state({ sessionId }, signal);
+          if (current.cursor !== promptResult.state.cursor || current.running || current.pendingInput?.length ||
+              hasPendingWorkQueue(current.queue) || this.admitting.has(sessionId)) {
+            throw new Error("Session changed before auto-archive");
+          }
           await this.archiveSession(sessionId, { stopActivity: false });
           archived = true;
         } catch (error) {
@@ -882,7 +1015,7 @@ export class AntigravityBridgeService {
           warnings.push(`autoArchive failed: ${archiveSkippedReason}`);
         }
       } else {
-        archiveSkippedReason = `kept visible in sidebar because stopping reason was "${promptResult.reason}"`;
+        archiveSkippedReason = `Kept visible (wait=${promptResult.reason}, turn=${promptResult.turnReason ?? "unverified"}, pendingQuestions=${promptResult.pendingQuestions.length}, pendingApprovals=${promptResult.pendingApprovals.length})`;
       }
     }
 
@@ -1059,13 +1192,20 @@ export class AntigravityBridgeService {
       );
     }
 
-    if (typeof userQuestions.answer === "function") {
-      const accepted = await userQuestions.answer(agent, callId, { answers: options.answers });
-      return { sessionId, callId, accepted: Boolean(accepted) };
+    const projections = await this.readProjections(sessionId, new AbortController().signal).catch(() => null);
+    const question = extractPendingQuestions(projections).find((item) => item.callId === callId);
+    if (question?.state === "open") {
+      throw new BridgeHttpError(409, "bridge/question-open",
+        "This foreground question must be answered in DSH Desktop. Only continued questions accept CLI answers.");
     }
-    if (typeof userQuestions.submit === "function") {
-      const accepted = await userQuestions.submit(agent, callId, { answers: options.answers });
-      return { sessionId, callId, accepted: Boolean(accepted) };
+    const submit = userQuestions.answer ?? userQuestions.submit;
+    if (typeof submit === "function") {
+      const accepted = await submit.call(userQuestions, agent, callId, { answers: options.answers });
+      if (!accepted) {
+        throw new BridgeHttpError(409, "bridge/answer-rejected",
+          "Question answer not accepted. Refresh status or answer in DSH Desktop.");
+      }
+      return { sessionId, callId, accepted: true };
     }
 
     throw new BridgeHttpError(

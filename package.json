@@ -1,7 +1,7 @@
 {
   "name": "dsh-antigravity-bridge",
-  "version": "0.3.0",
-  "description": "面向 DeepSeek Harness 桌面端的本机私有桥接插件：通过 0600 Unix Socket 让 Antigravity 等主 Agent 直接在指定工作区创建或续聊原生对话，完整复用桌面端官方渠道、已装插件与工作区隔离记忆。",
+  "version": "0.4.0",
+  "description": "面向 DeepSeek Harness 桌面端的本机私有桥接插件：通过 0600 Unix Socket 让 Antigravity、Codex 等主 Agent 直接在指定工作区创建或续聊原生对话，完整复用桌面端官方渠道、已装插件与工作区隔离记忆。",
   "type": "module",
   "main": "index.js",
   "bin": {
@@ -23,7 +23,7 @@
   ],
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "check:syntax": "node --check index.js src/paths.js src/attachments.js src/formatters.js src/model-resolver.js src/permissions.js src/bridge-service.js src/socket-server.js src/skill-template.js bin/dsh-antigravity.mjs test/bridge.test.mjs"
+    "check:syntax": "node scripts/check-syntax.mjs"
   },
   "dsh": {
     "bundle": {
@@ -34,6 +34,7 @@
     "dsh-plugin",
     "deepseek-harness",
     "antigravity",
+    "codex",
     "bridge",
     "automation",
     "workspace",

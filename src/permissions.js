@@ -10,9 +10,10 @@ function softGet(ctxLike, key) {
   if (!ctxLike) return undefined;
   if (typeof ctxLike.get === "function") {
     try {
-      return ctxLike.get(key);
+      const value = ctxLike.get(key);
+      if (value !== undefined) return value;
     } catch {
-      return undefined;
+      // Fall through to direct property access.
     }
   }
   return ctxLike[key];

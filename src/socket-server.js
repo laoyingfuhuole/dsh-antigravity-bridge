@@ -105,15 +105,40 @@ function mapErrorToHttp(error) {
     };
   }
 
-  const code = typeof error?.code === "string" ? error.code : "bridge/internal";
+  const name = typeof error?.name === "string" ? error.name : "";
+  const rawCode = typeof error?.code === "string" && error.code.length > 0 ? error.code : null;
+  const code = rawCode ?? (name && name !== "Error" ? name : "bridge/internal");
   let status = 500;
-  if (code.includes("not-found")) status = 404;
-  else if (code.includes("bad-request") || code.includes("invalid") || code.includes("UNSUPPORTED")) {
+  if (
+    name === "WorkspaceUnknownSessionError" ||
+    code === "SESSION_NOT_FOUND" ||
+    code.includes("not-found")
+  ) {
+    status = 404;
+  } else if (
+    name === "URIError" ||
+    code === "BAD_ANSWER" ||
+    code.includes("bad-request") ||
+    code.includes("invalid") ||
+    code.includes("UNSUPPORTED")
+  ) {
     status = 400;
-  } else if (code.includes("busy") || code.includes("conflict") || code.includes("active")) {
+  } else if (
+    name === "WorkspaceActiveSessionError" ||
+    name === "WorkspaceActiveSessionsError" ||
+    name === "WorkspaceArchivedSessionPinError" ||
+    name === "WorkspaceSessionOwnedError" ||
+    code === "REPLY_QUEUED" ||
+    code.includes("busy") ||
+    code.includes("conflict") ||
+    code.includes("active")
+  ) {
     status = 409;
-  } else if (code.includes("timeout")) status = 408;
-  else if (code.includes("cancelled") || error?.name === "AbortError") status = 499;
+  } else if (code.includes("timeout")) {
+    status = 408;
+  } else if (code.includes("cancelled") || name === "AbortError") {
+    status = 499;
+  }
 
   return {
     status,
@@ -173,6 +198,8 @@ export async function startBridgeSocketServer(service, options = {}) {
     await rm(paths.socketPath, { force: true }).catch(() => {});
   }
 
+  const activeControllers = new Set();
+
   const server = createServer(async (req, res) => {
     const authHeader = req.headers.authorization ?? "";
     const providedToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
@@ -185,6 +212,7 @@ export async function startBridgeSocketServer(service, options = {}) {
     }
 
     const abortController = new AbortController();
+    activeControllers.add(abortController);
     const onClose = () => {
       if (!res.writableEnded) {
         abortController.abort(new Error("Client disconnected"));
@@ -258,7 +286,7 @@ export async function startBridgeSocketServer(service, options = {}) {
 
       if (method === "POST" && pathname === "/run") {
         if (typeof body.sessionId === "string" && body.sessionId.trim()) {
-          await service.checkSessionWorkspace(body.sessionId.trim(), workspaceId);
+          await service.checkSessionWorkspace(body.sessionId.trim(), workspaceId, abortController.signal);
         }
         const wantsStream = body.stream === true || acceptsNdjson;
         if (wantsStream) {
@@ -281,9 +309,18 @@ export async function startBridgeSocketServer(service, options = {}) {
 
       const sessionMatch = /^\/sessions\/([^/]+)(?:\/([^/]+))?$/.exec(pathname);
       if (sessionMatch) {
-        const sessionId = decodeURIComponent(sessionMatch[1]);
+        let sessionId;
+        try {
+          sessionId = decodeURIComponent(sessionMatch[1]);
+        } catch {
+          throw new BridgeHttpError(
+            400,
+            "bridge/invalid-session-id",
+            "Invalid percent-encoding in sessionId."
+          );
+        }
         const action = sessionMatch[2] ?? "";
-        await service.checkSessionWorkspace(sessionId, workspaceId);
+        await service.checkSessionWorkspace(sessionId, workspaceId, abortController.signal);
 
         if (method === "GET" && (action === "" || action === "state")) {
           sendJson(res, 200, {
@@ -297,10 +334,15 @@ export async function startBridgeSocketServer(service, options = {}) {
           const afterSeq = parseIntQuery(url.searchParams.get("afterSeq"));
           const timeoutMs = parseIntQuery(url.searchParams.get("timeoutMs"));
           const maxMessages = parseIntQuery(url.searchParams.get("maxMessages"));
+          const rawRequestId = url.searchParams.get("requestId");
+          const requestId = rawRequestId === null ? undefined : rawRequestId;
+          if (requestId !== undefined && !requestId.trim()) {
+            throw new BridgeHttpError(400, "bridge/invalid-request-id", "requestId must be a nonempty string");
+          }
           ndjsonStream = beginNdjsonStream(res);
           await service.streamSession(
             sessionId,
-            { afterSeq, timeoutMs, maxMessages },
+            { afterSeq, requestId, timeoutMs, maxMessages },
             (frame) => ndjsonStream.write(frame),
             abortController.signal
           );
@@ -391,7 +433,10 @@ export async function startBridgeSocketServer(service, options = {}) {
         }
 
         if (method === "POST" && action === "answer") {
-          sendJson(res, 200, { ok: true, ...(await service.answerQuestion(sessionId, body)) });
+          sendJson(res, 200, {
+            ok: true,
+            ...(await service.answerQuestion(sessionId, body, abortController.signal)),
+          });
           return;
         }
       }
@@ -413,6 +458,7 @@ export async function startBridgeSocketServer(service, options = {}) {
         sendJson(res, mapped.status, mapped.body);
       }
     } finally {
+      activeControllers.delete(abortController);
       res.off("close", onClose);
     }
   });
@@ -431,10 +477,6 @@ export async function startBridgeSocketServer(service, options = {}) {
     server.listen(paths.socketPath);
   });
 
-  if (!namedPipe && process.platform !== "win32") {
-    await chmod(paths.socketPath, 0o600);
-  }
-
   const statePayload = {
     version: 2,
     instanceId,
@@ -451,22 +493,65 @@ export async function startBridgeSocketServer(service, options = {}) {
   };
 
   const tmpStatePath = `${paths.statePath}.${process.pid}.${instanceId}.tmp`;
-  await writeFile(tmpStatePath, `${JSON.stringify(statePayload, null, 2)}\n`, { mode: 0o600 });
-  if (process.platform !== "win32") {
-    await chmod(tmpStatePath, 0o600).catch(() => {});
+  try {
+    if (!namedPipe && process.platform !== "win32") {
+      await chmod(paths.socketPath, 0o600);
+    }
+    await writeFile(tmpStatePath, `${JSON.stringify(statePayload, null, 2)}\n`, { mode: 0o600 });
+    if (process.platform !== "win32") {
+      await chmod(tmpStatePath, 0o600).catch(() => {});
+    }
+    await rename(tmpStatePath, paths.statePath);
+  } catch (error) {
+    await new Promise((resolveClose) => {
+      server.close(() => resolveClose());
+      if (typeof server.closeAllConnections === "function") {
+        server.closeAllConnections();
+      }
+    });
+    await rm(tmpStatePath, { force: true }).catch(() => {});
+    if (!namedPipe) {
+      await rm(paths.socketPath, { force: true }).catch(() => {});
+    }
+    throw error;
   }
-  await rename(tmpStatePath, paths.statePath);
 
   let closed = false;
   async function close() {
     if (closed) return;
     closed = true;
 
+    const closeGraceMs =
+      Number.isInteger(options.closeGraceMs) && options.closeGraceMs >= 0
+        ? options.closeGraceMs
+        : 250;
+
+    // Abort in-flight bridge waits/streams without cancelling active DSH sessions.
+    for (const ctrl of activeControllers) {
+      if (!ctrl.signal.aborted) {
+        ctrl.abort(new Error("Bridge shutting down"));
+      }
+    }
+
     await new Promise((resolveClose) => {
-      server.close(() => resolveClose());
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(graceTimer);
+        resolveClose();
+      };
+      server.close(finish);
       if (typeof server.closeIdleConnections === "function") {
         server.closeIdleConnections();
       }
+      const graceTimer = setTimeout(() => {
+        if (typeof server.closeAllConnections === "function") {
+          server.closeAllConnections();
+        }
+        finish();
+      }, closeGraceMs);
+      graceTimer.unref?.();
     });
 
     // Always remove our own instance socket on POSIX, but only unlink state.json

@@ -247,11 +247,14 @@ export function formatEventRecord(record) {
   }
 
   if (event.type === "turn/end") {
+    const reason = event.data?.reason ?? null;
+    const error =
+      event.data?.error ?? (reason && typeof reason === "object" ? reason.error ?? null : null);
     return {
       ...base,
       turn: event.data?.turn ?? null,
-      reason: event.data?.reason ?? null,
-      error: event.data?.error ?? null,
+      reason,
+      error,
     };
   }
 

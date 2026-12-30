@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { mkdirSync, mkdtempSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { AntigravityBridgeService } from "../src/bridge-service.js";
@@ -14,6 +15,14 @@ import { isNamedPipePath, resolveBridgePaths } from "../src/paths.js";
 
 const execFileAsync = promisify(execFile);
 const CLI_BIN = fileURLToPath(new URL("../bin/dsh-antigravity.mjs", import.meta.url));
+const MOCK_WS_ROOT = mkdtempSync(join(tmpdir(), "dsh-ag-mock-ws-"));
+const MOCK_ALPHA_PATH = join(MOCK_WS_ROOT, "alpha");
+const MOCK_BETA_PATH = join(MOCK_WS_ROOT, "beta");
+mkdirSync(MOCK_ALPHA_PATH, { recursive: true });
+mkdirSync(MOCK_BETA_PATH, { recursive: true });
+after(async () => {
+  await rm(MOCK_WS_ROOT, { recursive: true, force: true });
+});
 
 // Minimal valid 1x1 transparent PNG
 const TINY_PNG_BASE64 =
@@ -24,7 +33,7 @@ function createMockContext() {
     {
       id: "ws-alpha",
       title: "alpha",
-      path: "/tmp/mock-ws/alpha",
+      path: MOCK_ALPHA_PATH,
       sessionIds: ["session-existing-1"],
       createdAt: "2026-10-27T00:00:00.000Z",
       updatedAt: "2026-12-04T00:00:00.000Z",
@@ -35,7 +44,7 @@ function createMockContext() {
     {
       id: "ws-beta",
       title: "beta",
-      path: "/tmp/mock-ws/beta",
+      path: MOCK_BETA_PATH,
       sessionIds: [],
       createdAt: "2026-10-26T00:00:00.000Z",
       updatedAt: "2026-11-28T00:00:00.000Z",
@@ -149,7 +158,7 @@ function createMockContext() {
   }
 
   // Seed existing session
-  makeAgent("session-existing-1", "/tmp/mock-ws/alpha");
+  makeAgent("session-existing-1", MOCK_ALPHA_PATH);
   sessionTitles.set("session-existing-1", "Existing Session");
 
   const ctx = {
@@ -1201,7 +1210,10 @@ test("require a unique workspace and check session ownership before any writes",
   for (const ref of ["alpha", "ALPHA", mock.workspaces[0].path]) {
     await assert.rejects(service.resolveWorkspace(ref), { code: "bridge/ambiguous-workspace" });
   }
+  await assert.rejects(send({ workspace: "ws-alpha" }), { code: "bridge/workspace-mismatch" });
   assert.equal(mock.receivedPrompts.length, 0);
+  // Restore distinct paths while keeping duplicate titles: explicit workspace ID resolves unambiguously.
+  mock.workspaces[1].path = MOCK_BETA_PATH;
   assert.equal((await send({ workspace: "ws-alpha" })).accepted, true);
 });
 
@@ -1503,6 +1515,504 @@ test("CLI and socket enforce one existing workspace on creation, handoff, reads 
     assert.equal(local.items.length, 2);
     assert.ok(local.items.every((s) => s.workspaceId === beta.id));
     assert.equal(registrations, 0);
+  } finally {
+    await dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("v0.5.1 live workingDirectory drift guard blocks mismatched online/offline/resumed/remote sessions before writes", async () => {
+  const root = await mkdtemp(join(tmpdir(), "dsh-wd-guard-"));
+  const dirA = join(root, "ws-a");
+  const dirB = join(root, "ws-b");
+  const worktreeDir = join(root, "external-worktree");
+  await mkdir(dirA);
+  await mkdir(dirB);
+  await mkdir(worktreeDir);
+
+  const { mock, sid, service, agent } = fixture();
+  mock.workspaces[0].path = dirA;
+  mock.workspaces[1].path = dirB;
+  agent.session.header.cwd = dirA;
+
+  let liveCwd = dirA;
+  let remoteHost = undefined;
+  let projectedCwd = dirA;
+  mock.ctx.workingDirectory = {
+    get: () => liveCwd,
+    host: () => remoteHost,
+  };
+  const origProjections = mock.ctx.sessionController.historyController.projections;
+  mock.ctx.sessionController.historyController.projections = async (req) => {
+    const base = await origProjections(req);
+    return {
+      ...base,
+      values: { ...base.values, workingDirectory: projectedCwd },
+    };
+  };
+
+  const runtimeDir = join(root, "runtime");
+  const dispose = await apply(mock.ctx, { runtimeDir });
+  try {
+    const state = JSON.parse(await readFile(join(runtimeDir, "state.json"), "utf8"));
+    const call = (method, path, body, cwd = dirA) =>
+      sockRequest(state.socketPath, method, path, { token: state.token, body, cwd });
+
+    // 1. Live session registered in A but working in B -> 409 before permission/model changes or prompt delivery
+    liveCwd = dirB;
+    const switched = await call("POST", `/sessions/${sid}/prompt`, {
+      client: "codex",
+      permissionPreset: "read-only",
+      text: "should be blocked",
+      wait: false,
+    });
+    assert.equal(switched.status, 409);
+    assert.equal(switched.json.error.code, "bridge/workspace-mismatch");
+    assert.equal(mock.receivedPrompts.length, 0);
+    assert.equal(mock.sessionPresets.has(sid), false);
+
+    // 2. Live session moved to an unregistered external worktree -> 409
+    liveCwd = worktreeDir;
+    const wtBlocked = await call("GET", `/sessions/${sid}/state`);
+    assert.equal(wtBlocked.status, 409);
+    assert.equal(wtBlocked.json.error.code, "bridge/workspace-mismatch");
+
+    // 3. Live session targeting non-local execution host -> 409
+    liveCwd = dirA;
+    remoteHost = { id: "ssh-1", cwd: "/remote/repo" };
+    const remoteBlocked = await call("GET", `/sessions/${sid}/state`);
+    assert.equal(remoteBlocked.status, 409);
+    assert.equal(remoteBlocked.json.error.code, "bridge/workspace-mismatch");
+    remoteHost = undefined;
+
+    // 4. Offline session whose persisted workingDirectory projection is B -> blocked before resuming
+    mock.liveAgents.delete(sid);
+    projectedCwd = dirB;
+    let resumeCalls = 0;
+    const origResolve = mock.ctx.sessionController.resolveAgent;
+    mock.ctx.sessionController.resolveAgent = async (id) => {
+      resumeCalls++;
+      mock.liveAgents.set(sid, agent);
+      return origResolve(id);
+    };
+    const offlineBlocked = await call("POST", `/sessions/${sid}/prompt`, {
+      text: "offline drift",
+      wait: false,
+    });
+    assert.equal(offlineBlocked.status, 409);
+    assert.equal(offlineBlocked.json.error.code, "bridge/workspace-mismatch");
+    assert.equal(resumeCalls, 0);
+
+    // 5. Offline projection says A, but resuming reveals live cwd drifted to B -> re-check blocks before writes
+    projectedCwd = dirA;
+    liveCwd = dirB;
+    const resumedBlocked = await call("POST", `/sessions/${sid}/prompt`, {
+      permissionPreset: "read-only",
+      text: "post-resume drift",
+      wait: false,
+    });
+    assert.equal(resumedBlocked.status, 409);
+    assert.equal(resumedBlocked.json.error.code, "bridge/workspace-mismatch");
+    assert.equal(resumeCalls, 1);
+    assert.equal(mock.receivedPrompts.length, 0);
+    assert.equal(mock.sessionPresets.has(sid), false);
+
+    // 6. Matching live cwd in A succeeds cleanly
+    liveCwd = dirA;
+    const ok = await call("POST", `/sessions/${sid}/prompt`, {
+      client: "antigravity",
+      text: "safe in A",
+      wait: false,
+    });
+    assert.equal(ok.status, 200);
+    assert.equal(mock.receivedPrompts.length, 1);
+
+    // 7. Missing workingDirectory service + projection read failure fails closed (409),
+    //    even if session header cwd drifted to B.
+    const savedWd = mock.ctx.workingDirectory;
+    const savedProj = mock.ctx.sessionController.historyController.projections;
+    delete mock.ctx.workingDirectory;
+    agent.session.header.cwd = dirB;
+    mock.ctx.sessionController.historyController.projections = async () => {
+      throw new Error("projection unavailable");
+    };
+    const failClosed = await call("POST", `/sessions/${sid}/prompt`, {
+      permissionPreset: "read-only",
+      text: "must fail closed",
+      wait: false,
+    });
+    assert.equal(failClosed.status, 409);
+    assert.equal(failClosed.json.error.code, "bridge/workspace-mismatch");
+    assert.equal(mock.receivedPrompts.length, 1);
+    assert.equal(mock.sessionPresets.has(sid), false);
+    mock.ctx.workingDirectory = savedWd;
+    mock.ctx.sessionController.historyController.projections = savedProj;
+    agent.session.header.cwd = dirA;
+
+    // 8. answerQuestion re-verifies live workingDirectory after resuming an offline session.
+    const origProjWithQuestion = mock.ctx.sessionController.historyController.projections;
+    mock.ctx.sessionController.historyController.projections = async (req) => {
+      const base = await origProjWithQuestion(req);
+      return {
+        ...base,
+        values: {
+          ...base.values,
+          userQuestions: {
+            active: [{ callId: "call-q-drift", state: "continued", questions: [{ id: "q1", question: "Proceed?" }] }],
+            settled: [],
+          },
+        },
+      };
+    };
+
+    // Offline projection says B -> direct service.answerQuestion blocks before resuming.
+    mock.liveAgents.delete(sid);
+    projectedCwd = dirB;
+    liveCwd = dirB;
+    const resumeBeforeDirect = resumeCalls;
+    await assert.rejects(
+      service.answerQuestion(sid, {
+        workspace: mock.workspaces[0].id,
+        callId: "call-q-drift",
+        answers: [{ id: "q1", selected: ["yes"] }],
+      }),
+      { code: "bridge/workspace-mismatch" }
+    );
+    assert.equal(resumeCalls, resumeBeforeDirect);
+    assert.equal(mock.answeredCalls.length, 0);
+
+    // Offline projection says A, but resuming reveals live cwd is B -> 409 and no answer submitted.
+    mock.liveAgents.delete(sid);
+    projectedCwd = dirA;
+    liveCwd = dirB;
+    const answerDrift = await call("POST", `/sessions/${sid}/answer`, {
+      callId: "call-q-drift",
+      answers: [{ id: "q1", selected: ["yes"] }],
+    });
+    assert.equal(answerDrift.status, 409);
+    assert.equal(answerDrift.json.error.code, "bridge/workspace-mismatch");
+    assert.equal(mock.answeredCalls.length, 0);
+
+    // Control: offline projection says A and live cwd remains A -> 200 and answer submitted.
+    mock.liveAgents.delete(sid);
+    projectedCwd = dirA;
+    liveCwd = dirA;
+    const answerOk = await call("POST", `/sessions/${sid}/answer`, {
+      callId: "call-q-drift",
+      answers: [{ id: "q1", selected: ["yes"] }],
+    });
+    assert.equal(answerOk.status, 200);
+    assert.equal(mock.answeredCalls.length, 1);
+  } finally {
+    await dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("v0.5.1 outcome attribution, goal protection, compact-checkpoint, timeout questions, turnError, stream requestId, and HTTP errors", async () => {
+  const root = await mkdtemp(join(tmpdir(), "dsh-v051-"));
+  const dirA = join(root, "ws-a");
+  await mkdir(dirA);
+
+  const { mock, sid, service, agent } = fixture();
+  mock.workspaces[0].path = dirA;
+  agent.session.header.cwd = dirA;
+
+  let records = [];
+  let pending = [];
+  let goalProj = null;
+  let liveGoal = undefined;
+  let waitReason = "idle";
+  let failProjections = false;
+  let archiveCalls = 0;
+
+  const add = (type, data, extra = {}) =>
+    records.push({ event: { type, seq: records.length, time: Date.now(), data, ...extra } });
+  const appendTurn = (source, text, ending = { kind: "completed" }) => {
+    add("turn/start", { turn: 1 });
+    add("user/message", { source, content: [{ type: "text", text: "prompt" }] }, { surfaceOp: "append" });
+    add("assistant/message", { content: [{ type: "text", text }] });
+    add("turn/end", { turn: 1, reason: ending });
+  };
+  const reset = () => {
+    records = [];
+    pending = [];
+    goalProj = null;
+    liveGoal = undefined;
+    waitReason = "idle";
+    failProjections = false;
+    appendTurn({ kind: "user", rpcId: "req-1" }, "first reply");
+  };
+
+  mock.ctx.goals = {
+    get: () => liveGoal,
+  };
+  mock.ctx.workspaceRegistry.archiveSession = async () => {
+    archiveCalls++;
+  };
+  mock.ctx.sessionController.stateController.state = async () => ({
+    cursor: records.length - 1,
+    active: true,
+    running: waitReason === "timeout",
+    queue: [],
+    pendingInput: [],
+  });
+  mock.ctx.sessionController.stateController.wait = async () => ({
+    reason: waitReason,
+    state: {
+      cursor: records.length - 1,
+      active: true,
+      running: waitReason === "timeout",
+      queue: [],
+      pendingInput: [],
+    },
+    output: {
+      records: records.filter((r) => r.event.type === "assistant/message").reverse(),
+      truncated: false,
+    },
+  });
+  mock.ctx.sessionController.historyController.events = async () => ({
+    cursor: records.length - 1,
+    hasMore: false,
+    records,
+  });
+  mock.ctx.sessionController.historyController.projections = async () => {
+    if (failProjections) throw new Error("projection store offline");
+    return {
+      kind: "sequenced",
+      asOfSeq: records.length - 1,
+      values: {
+        title: "v0.5.1 Test",
+        userQuestions: { active: pending, settled: [] },
+        goal: goalProj,
+      },
+    };
+  };
+  mock.ctx.sessionController.commands.prompt = async (req) => {
+    appendTurn({ kind: "user", rpcId: req.requestId }, "run reply");
+    return { accepted: true };
+  };
+
+  const runtimeDir = join(root, "runtime");
+  const dispose = await apply(mock.ctx, { runtimeDir });
+  try {
+    const state = JSON.parse(await readFile(join(runtimeDir, "state.json"), "utf8"));
+    const call = (method, path, body) =>
+      sockRequest(state.socketPath, method, path, { token: state.token, body, cwd: dirA });
+
+    // 1. Unbound wait (no requestId) reports session result but verified is strictly false
+    reset();
+    const unbound = await service.waitSession(sid, {});
+    assert.equal(unbound.turnReason, "completed");
+    assert.equal(unbound.replyText, "first reply");
+    assert.equal(unbound.verified, false);
+
+    // 2. Bound wait with matching requestId -> verified true
+    const bound = await service.waitSession(sid, { requestId: "req-1" });
+    assert.equal(bound.verified, true);
+    assert.equal(bound.replyText, "first reply");
+    assert.equal(bound.turnError, null);
+
+    // 3. Stream endpoint forwards requestId & preserves afterSeq
+    const badStream = await call("GET", `/sessions/${sid}/stream?afterSeq=-1&requestId=unrelated`);
+    assert.equal(badStream.status, 200);
+    const badDone = badStream.frames.at(-1);
+    assert.equal(badDone.type, "done");
+    assert.equal(badDone.verified, false);
+    assert.equal(badDone.replyText, "");
+
+    const goodStream = await call("GET", `/sessions/${sid}/stream?afterSeq=-1&requestId=req-1`);
+    assert.equal(goodStream.status, 200);
+    const goodDone = goodStream.frames.at(-1);
+    assert.equal(goodDone.verified, true);
+    assert.equal(goodDone.replyText, "first reply");
+
+    // 4. Replace-surface compact-checkpoint after turn/end does not wipe turnReason/verified
+    add("user/message", { source: { kind: "compact-checkpoint" }, content: [] }, { surfaceOp: "replace" });
+    const afterCompact = await service.waitSession(sid, { requestId: "req-1" });
+    assert.equal(afterCompact.turnReason, "completed");
+    assert.equal(afterCompact.verified, true);
+    assert.equal(afterCompact.replyText, "first reply");
+
+    // 5. DSH goal continuation preserves original bounded reply & turnReason, sets goalContinued=true, verified=false
+    reset();
+    appendTurn({ kind: "goal", goalId: "g-1", round: 1, revision: 1 }, "goal round text");
+    const afterGoal = await service.waitSession(sid, { requestId: "req-1" });
+    assert.equal(afterGoal.turnReason, "completed");
+    assert.equal(afterGoal.superseded, false);
+    assert.equal(afterGoal.goalContinued, true);
+    assert.equal(afterGoal.verified, false);
+    assert.equal(afterGoal.replyText, "first reply");
+
+    // 6. User prompt after goal (or goal after user prompt) stays permanently superseded
+    appendTurn({ kind: "user", rpcId: "req-2" }, "another user");
+    appendTurn({ kind: "goal", goalId: "g-1", round: 2, revision: 1 }, "later goal");
+    const afterUserThenGoal = await service.waitSession(sid, { requestId: "req-1" });
+    assert.equal(afterUserThenGoal.superseded, true);
+    assert.equal(afterUserThenGoal.turnReason, null);
+    assert.equal(afterUserThenGoal.replyText, "");
+    assert.equal(afterUserThenGoal.verified, false);
+
+    // 7. turn/end reason.error surfaces in history formatter AND waitSession().turnError (verified=true when bound)
+    records = [];
+    appendTurn({ kind: "user", rpcId: "req-1" }, "partial", {
+      kind: "error",
+      error: { message: "DeepSeek stream idle timeout", code: "TIMEOUT" },
+    });
+    const histRes = await service.getSessionHistory(sid, { limit: 10 });
+    const endRec = histRes.records.at(-1);
+    assert.equal(endRec.type, "turn/end");
+    assert.equal(endRec.error.code, "TIMEOUT");
+    assert.equal(endRec.error.message, "DeepSeek stream idle timeout");
+    const errWait = await service.waitSession(sid, { requestId: "req-1" });
+    assert.equal(errWait.turnReason, "error");
+    assert.equal(errWait.verified, true);
+    assert.equal(errWait.turnError.code, "TIMEOUT");
+
+    // 8. Timeout populates continued pendingQuestions; failed projection read marks questionsUnknown=true
+    reset();
+    waitReason = "timeout";
+    pending = [{ callId: "q-cont", state: "continued", questions: [{ id: "q1", question: "Proceed?" }] }];
+    const timedOut = await service.waitSession(sid, { requestId: "req-1" });
+    assert.equal(timedOut.reason, "timeout");
+    assert.equal(timedOut.verified, false);
+    assert.equal(timedOut.pendingQuestions.length, 1);
+    assert.equal(timedOut.pendingQuestions[0].callId, "q-cont");
+    assert.equal(timedOut.questionsUnknown, undefined);
+
+    failProjections = true;
+    const timedOutUnknown = await service.waitSession(sid, { requestId: "req-1" });
+    assert.equal(timedOutUnknown.pendingQuestions.length, 0);
+    assert.equal(timedOutUnknown.questionsUnknown, true);
+    assert.match(timedOutUnknown.inspectionError, /projection store offline/);
+
+    // 9. Active armed goal during idle gap blocks verified and auto-archive
+    reset();
+    goalProj = { goal: { phase: "active", id: "g-1", revision: 1 }, roundsStarted: 0 };
+    liveGoal = { phase: "active", activation: "armed", id: "g-1", revision: 1 };
+    const idleGap = await service.runTask({
+      sessionId: sid,
+      workspace: mock.workspaces[0].id,
+      text: "kick off goal",
+      autoArchive: true,
+    });
+    assert.equal(idleGap.verified, false);
+    assert.equal(idleGap.goalActive, true);
+    assert.equal(idleGap.archived, false);
+    assert.equal(archiveCalls, 0);
+
+    // 10. Explicit HTTP status mapping for DSH native errors and invalid percent-encoding
+    const badPct = await call("GET", "/sessions/%ZZ/state");
+    assert.equal(badPct.status, 400);
+    assert.equal(badPct.json.error.code, "bridge/invalid-session-id");
+
+    const userQuestions = agent.ctx.get("userQuestions");
+    const cases = [
+      { target: "archive", route: "archive", body: {}, err: Object.assign(new Error("active"), { name: "WorkspaceActiveSessionError" }), status: 409, code: "WorkspaceActiveSessionError" },
+      { target: "archive", route: "archive", body: {}, err: Object.assign(new Error("archived"), { name: "WorkspaceArchivedSessionPinError" }), status: 409, code: "WorkspaceArchivedSessionPinError" },
+      { target: "archive", route: "archive", body: {}, err: Object.assign(new Error("unknown"), { name: "WorkspaceUnknownSessionError" }), status: 404, code: "WorkspaceUnknownSessionError" },
+      { target: "answer", route: "answer", body: { callId: "q-1", answers: [{ id: "a", selected: ["yes"] }] }, err: Object.assign(new Error("bad answer"), { name: "UserQuestionError", code: "BAD_ANSWER" }), status: 400, code: "BAD_ANSWER" },
+      { target: "answer", route: "answer", body: { callId: "q-1", answers: [{ id: "a", selected: ["yes"] }] }, err: Object.assign(new Error("queued"), { name: "UserQuestionError", code: "REPLY_QUEUED" }), status: 409, code: "REPLY_QUEUED" },
+    ];
+    for (const c of cases) {
+      if (c.target === "archive") {
+        mock.ctx.workspaceRegistry.archiveSession = async () => {
+          throw c.err;
+        };
+      } else {
+        userQuestions.answer = async () => {
+          throw c.err;
+        };
+      }
+      const resp = await call("POST", `/sessions/${sid}/${c.route}`, c.body);
+      assert.equal(resp.status, c.status, c.code);
+      assert.equal(resp.json.error.code, c.code);
+    }
+
+    // 11. Auto-archive TOCTOU guard: a new turn completing during the final projection check
+    //     prevents archiving even when projections return stale asOfSeq.
+    mock.ctx.workspaceRegistry.archiveSession = async () => {
+      archiveCalls++;
+    };
+    const baseProjFn = mock.ctx.sessionController.historyController.projections;
+    const basePromptFn = mock.ctx.sessionController.commands.prompt;
+    for (const staleAsOfSeq of [false, true]) {
+      reset();
+      archiveCalls = 0;
+      let prompted = false;
+      let postPromptProjReads = 0;
+      mock.ctx.sessionController.commands.prompt = async (req) => {
+        const res = await basePromptFn(req);
+        prompted = true;
+        return res;
+      };
+      mock.ctx.sessionController.historyController.projections = async (req) => {
+        const snapCursor = records.length - 1;
+        if (prompted && ++postPromptProjReads === 2) {
+          appendTurn({ kind: "user", rpcId: "interleaved-req" }, "interleaved reply");
+        }
+        const res = await baseProjFn(req);
+        return staleAsOfSeq ? { ...res, asOfSeq: snapCursor } : res;
+      };
+      const raced = await service.runTask({
+        sessionId: sid,
+        workspace: mock.workspaces[0].id,
+        requestId: "toctou-req",
+        text: "archive me if idle",
+        autoArchive: true,
+      });
+      assert.equal(postPromptProjReads, 2, `staleAsOfSeq=${staleAsOfSeq}`);
+      assert.equal(raced.archived, false, `staleAsOfSeq=${staleAsOfSeq}`);
+      assert.equal(archiveCalls, 0, `staleAsOfSeq=${staleAsOfSeq}`);
+    }
+    mock.ctx.sessionController.commands.prompt = basePromptFn;
+    mock.ctx.sessionController.historyController.projections = baseProjFn;
+
+    // 12. Long goal continuations that push original replies out of waitResult.output's tail
+    //     still recover the bounded original reply from durable history while honoring maxMessages.
+    const origWaitFn = mock.ctx.sessionController.stateController.wait;
+    mock.ctx.sessionController.stateController.wait = async ({ afterSeq = -1, maxMessages = 50 }) => {
+      const replies = records
+        .filter((r) => r.event.type === "assistant/message" && r.event.seq > afterSeq)
+        .reverse();
+      return {
+        reason: "idle",
+        state: { cursor: records.length - 1, active: true, running: false, queue: [], pendingInput: [] },
+        output: {
+          records: replies.slice(0, maxMessages),
+          truncated: replies.length > maxMessages,
+        },
+      };
+    };
+
+    for (const [maxMessages, rounds] of [[1, 1], [undefined, 50]]) {
+      reset();
+      for (let round = 1; round <= rounds; round++) {
+        appendTurn({ kind: "goal", goalId: "g-long", revision: 1, round }, `goal round ${round}`);
+      }
+      const res = await service.waitSession(sid, { requestId: "req-1", afterSeq: -1, maxMessages });
+      assert.equal(res.goalContinued, true);
+      assert.equal(res.verified, false);
+      assert.equal(res.replyText, "first reply");
+      assert.equal(res.truncated, false);
+    }
+
+    // Multiple assistant messages inside the original turn still honor maxMessages & truncated.
+    records = [];
+    add("turn/start", { turn: 1 });
+    add("user/message", { source: { kind: "user", rpcId: "req-multi" }, content: [{ type: "text", text: "go" }] }, { surfaceOp: "append" });
+    add("assistant/message", { content: [{ type: "text", text: "part 1" }] });
+    add("assistant/message", { content: [{ type: "text", text: "part 2" }] });
+    add("turn/end", { turn: 1, reason: { kind: "completed" } });
+    appendTurn({ kind: "goal", goalId: "g-multi", revision: 1, round: 1 }, "goal 1");
+    appendTurn({ kind: "goal", goalId: "g-multi", revision: 1, round: 2 }, "goal 2");
+    const multiRes = await service.waitSession(sid, { requestId: "req-multi", afterSeq: -1, maxMessages: 1 });
+    assert.equal(multiRes.goalContinued, true);
+    assert.equal(multiRes.verified, false);
+    assert.equal(multiRes.replyText, "part 2");
+    assert.equal(multiRes.messages.length, 1);
+    assert.equal(multiRes.truncated, true);
+    mock.ctx.sessionController.stateController.wait = origWaitFn;
   } finally {
     await dispose();
     await rm(root, { recursive: true, force: true });

@@ -46,7 +46,7 @@ Commands:
        [--timeout SEC] [--steer] [--stdin | <prompt...>]
                                          Send a follow-up message to an existing session
   status <sessionId>                     Inspect live session state, pending questions & approvals
-  stream <sessionId> [--after-seq N] [--timeout SEC]
+  stream <sessionId> [--after-seq N] [--request-id ID] [--timeout SEC]
                                          Stream real-time tool & message events until completion
   wait <sessionId> [--after-seq N] [--request-id ID] [--timeout SEC]
                                          Wait until session finishes or needs input
@@ -313,6 +313,14 @@ function printStreamFrame(frame, rawJson) {
       console.log(
         `[session=${frame.sessionId} reason=${frame.reason} turn=${frame.turnReason ?? "unknown"} duration=${frame.durationMs ?? 0}ms${archivedTag}]`
       );
+      if (frame.turnError) {
+        const errMsg =
+          typeof frame.turnError === "string"
+            ? frame.turnError
+            : frame.turnError.message ?? JSON.stringify(frame.turnError);
+        const errCode = frame.turnError?.code ? `[${frame.turnError.code}] ` : "";
+        console.error(`turn error: ${errCode}${errMsg}`);
+      }
       if (frame.warnings?.length) {
         for (const w of frame.warnings) console.error(`warning: ${w}`);
       }
@@ -414,6 +422,14 @@ function printHuman(command, data) {
         console.log(`[session=${data.sessionId} queued beforeSeq=${data.beforeSeq} requestId=${data.requestId}]`);
       }
       if (command === "wait" && data.superseded) console.error("Another prompt followed this request. Check session history.");
+      if (data.turnError) {
+        const errMsg =
+          typeof data.turnError === "string"
+            ? data.turnError
+            : data.turnError.message ?? JSON.stringify(data.turnError);
+        const errCode = data.turnError?.code ? `[${data.turnError.code}] ` : "";
+        console.error(`turn error: ${errCode}${errMsg}`);
+      }
       if (data.warnings?.length) {
         for (const w of data.warnings) console.error(`warning: ${w}`);
       }
@@ -827,6 +843,7 @@ async function main() {
       const timeoutMs = parseTimeoutMs(flags.timeout, 300_000);
       const params = new URLSearchParams();
       if (flags["after-seq"] !== undefined) params.set("afterSeq", flags["after-seq"]);
+      if (flags["request-id"] !== undefined) params.set("requestId", flags["request-id"]);
       params.set("timeoutMs", String(timeoutMs));
       await callBridgeStream(
         state,

@@ -42,9 +42,10 @@ function softGet(ctxLike, key) {
   if (!ctxLike) return undefined;
   if (typeof ctxLike.get === "function") {
     try {
-      return ctxLike.get(key);
+      const value = ctxLike.get(key);
+      if (value !== undefined) return value;
     } catch {
-      return undefined;
+      // Fall through to direct property access.
     }
   }
   return ctxLike[key];
@@ -127,7 +128,7 @@ export class AntigravityBridgeService {
     this.ctx = ctx;
     this.admitting = new Set();
     this.startedAt = new Date().toISOString();
-    this.pluginVersion = config.pluginVersion ?? "0.5.0";
+    this.pluginVersion = config.pluginVersion ?? "0.5.1";
     this.transport = config.transport ?? (process.platform === "win32" ? "named-pipe" : "unix-socket");
     this.defaults = {
       provider: config.defaultProvider ?? DEFAULT_OFFICIAL_PROVIDER_CANDIDATES[0],
@@ -304,7 +305,100 @@ export class AntigravityBridgeService {
     );
   }
 
-  async checkSessionWorkspace(sessionId, ref) {
+  async assertSessionWorkingDirectory(sessionId, workspace, liveAgent, signal) {
+    const agent = liveAgent ?? this.ctx.agents?.get?.(sessionId);
+    const wdService =
+      softGet(agent?.ctx, "workingDirectory") ?? softGet(this.ctx, "workingDirectory");
+    const hasWdService = Boolean(wdService && typeof wdService.get === "function");
+
+    let resolvedCwd;
+    if (agent?.session && hasWdService) {
+      try {
+        if (typeof wdService.host === "function" && wdService.host(agent.session)) {
+          throw new BridgeHttpError(
+            409,
+            "bridge/workspace-mismatch",
+            `Session "${sessionId}" is targeting a non-local execution host outside workspace "${workspace.id}".`
+          );
+        }
+        resolvedCwd = await wdService.get(agent.session);
+      } catch (error) {
+        if (error instanceof BridgeHttpError) throw error;
+        throw new BridgeHttpError(
+          409,
+          "bridge/workspace-mismatch",
+          `Could not verify the current working directory of session "${sessionId}".`
+        );
+      }
+    } else {
+      const controller = this.ctx.sessionController;
+      const canReadProjections =
+        typeof controller?.projections === "function" ||
+        typeof controller?.historyController?.projections === "function";
+      let projections = null;
+      if (canReadProjections) {
+        try {
+          projections = await this.readProjections(sessionId, signal);
+        } catch (error) {
+          signal?.throwIfAborted?.();
+          throw new BridgeHttpError(
+            409,
+            "bridge/workspace-mismatch",
+            `Could not verify the current working directory of session "${sessionId}".`
+          );
+        }
+      }
+
+      const values = projections?.values;
+      if (values && values.workingDirectoryHost) {
+        throw new BridgeHttpError(
+          409,
+          "bridge/workspace-mismatch",
+          `Session "${sessionId}" is targeting a non-local execution host outside workspace "${workspace.id}".`
+        );
+      }
+      if (values && Object.hasOwn(values, "workingDirectory")) {
+        resolvedCwd = values.workingDirectory;
+      } else if (!hasWdService && typeof agent?.session?.header?.cwd === "string") {
+        // Legacy hosts without a workingDirectory service or projection fall back to
+        // the session header cwd, still verified strictly against registered roots below.
+        resolvedCwd = agent.session.header.cwd;
+      } else {
+        resolvedCwd = null;
+      }
+    }
+
+    if (typeof resolvedCwd !== "string" || !isAbsolute(resolvedCwd) || resolvedCwd.includes("\0")) {
+      throw new BridgeHttpError(
+        409,
+        "bridge/workspace-mismatch",
+        `Could not verify the current working directory of session "${sessionId}".`
+      );
+    }
+
+    let cwdWorkspace;
+    try {
+      cwdWorkspace = await this.workspaceForDirectory(resolvedCwd);
+    } catch (error) {
+      throw new BridgeHttpError(
+        409,
+        "bridge/workspace-mismatch",
+        `Session "${sessionId}" is currently working in "${resolvedCwd}", which does not belong to workspace "${workspace.id}".`,
+        { sessionId, workingDirectory: resolvedCwd, causeCode: error?.code }
+      );
+    }
+
+    if (String(cwdWorkspace.id) !== String(workspace.id)) {
+      throw new BridgeHttpError(
+        409,
+        "bridge/workspace-mismatch",
+        `Session "${sessionId}" is currently working in "${resolvedCwd}" (workspace "${cwdWorkspace.id}"), not workspace "${workspace.id}".`,
+        { sessionId, workingDirectory: resolvedCwd, actualWorkspaceId: String(cwdWorkspace.id) }
+      );
+    }
+  }
+
+  async checkSessionWorkspace(sessionId, ref, signal = new AbortController().signal, liveAgent = undefined) {
     if (ref === undefined) return;
     const workspace = await this.resolveWorkspace(ref);
     const registry = this.ctx.workspaceRegistry;
@@ -315,6 +409,7 @@ export class AntigravityBridgeService {
       throw new BridgeHttpError(409, "bridge/workspace-mismatch",
         `Session "${sessionId}" does not belong to workspace "${workspace.id}"`);
     }
+    await this.assertSessionWorkingDirectory(sessionId, workspace, liveAgent, signal);
   }
 
   async listModels(options = {}) {
@@ -574,9 +669,61 @@ export class AntigravityBridgeService {
       : controller.historyController.projections({ sessionId }, signal);
   }
 
-  async inspectStop(sessionId, state, afterSeq, requestId, signal) {
+  inspectGoalActivity(sessionId, projections = null) {
+    const liveAgent = this.ctx.agents?.get?.(sessionId);
+    const goalsService = softGet(liveAgent?.ctx, "goals") ?? softGet(this.ctx, "goals");
+
+    if (liveAgent && goalsService && typeof goalsService.get === "function") {
+      try {
+        const view = goalsService.get(liveAgent);
+        if (!view) {
+          return { active: false, unknown: false, phase: null, activation: null };
+        }
+        const phase = view.phase ?? view.goal?.phase ?? null;
+        const activation = view.activation ?? null;
+        const active = phase === "active" && activation !== "disarmed";
+        return { active, unknown: false, phase, activation };
+      } catch (error) {
+        return {
+          active: false,
+          unknown: true,
+          phase: null,
+          activation: null,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+    }
+
+    const projected = projections?.values?.goal;
+    if (projected && typeof projected === "object") {
+      const phase = projected.goal?.phase ?? projected.phase ?? null;
+      if (phase === "active") {
+        // Persisted goal projections carry phase without process-local activation;
+        // fail closed when live goal state cannot confirm it is disarmed.
+        return { active: true, unknown: true, phase, activation: null };
+      }
+      return { active: false, unknown: false, phase, activation: null };
+    }
+
+    if (goalsService && (!projections || !projections.values)) {
+      return { active: false, unknown: true, phase: null, activation: null };
+    }
+
+    return { active: false, unknown: false, phase: null, activation: null };
+  }
+
+  async inspectStop(sessionId, state, afterSeq, requestId, signal, maxMessages = 50) {
     // Fail closed for archival when the host cannot supply a complete snapshot.
-    const result = { pendingQuestions: [], pendingApprovals: [], turnReason: null, verified: false };
+    const result = {
+      pendingQuestions: [],
+      pendingApprovals: [],
+      turnReason: null,
+      turnError: null,
+      verified: false,
+      superseded: false,
+      goalContinued: false,
+      goalActive: false,
+    };
     try {
       const projections = await this.readProjections(sessionId, signal).catch((error) => {
         signal.throwIfAborted();
@@ -584,9 +731,25 @@ export class AntigravityBridgeService {
         return null;
       });
       result.pendingQuestions = extractPendingQuestions(projections);
+      const goalStatus = this.inspectGoalActivity(sessionId, projections);
+      result.goalActive = goalStatus.active;
+      if (goalStatus.error && !result.inspectionError) {
+        result.inspectionError = goalStatus.error;
+      }
+
       const records = [];
       let beforeSeq;
       const throughSeq = state.cursor;
+      let turn = {
+        bound: requestId !== undefined,
+        turnReason: null,
+        turnError: null,
+        superseded: false,
+        goalContinued: false,
+        matched: requestId === undefined,
+        requestSeq: undefined,
+        replyThroughSeq: undefined,
+      };
       for (let page = 0; page < 5; page++) {
         const history = await this.readEvents(sessionId, {
           maxMessages: 200, throughSeq, ...(beforeSeq === undefined ? {} : { beforeSeq }),
@@ -595,17 +758,42 @@ export class AntigravityBridgeService {
         if (!Array.isArray(batch)) break;
         records.unshift(...batch);
         const oldest = batch[0]?.event?.seq ?? batch[0]?.seq;
-        const turn = inspectTurn(records, afterSeq, requestId);
+        turn = inspectTurn(records, afterSeq, requestId);
         result.turnReason = turn.turnReason;
+        result.turnError = turn.turnError;
         result.superseded = turn.superseded;
+        result.goalContinued = turn.goalContinued;
         result.requestSeq = turn.requestSeq;
+        result.replyThroughSeq = turn.replyThroughSeq;
         if (turn.matched || !history.hasMore || !Number.isInteger(oldest) ||
             oldest <= afterSeq + 1 || oldest >= beforeSeq) break;
         beforeSeq = oldest;
       }
+      if (
+        turn.bound &&
+        turn.matched &&
+        !turn.superseded &&
+        Number.isInteger(turn.requestSeq) &&
+        Number.isInteger(turn.replyThroughSeq)
+      ) {
+        const boundedAssistant = records.filter((record) => {
+          const event = record?.event ?? record;
+          return (
+            event?.type === "assistant/message" &&
+            event.seq > turn.requestSeq &&
+            event.seq <= turn.replyThroughSeq
+          );
+        });
+        result.boundedOutput = {
+          records: boundedAssistant.slice(-maxMessages).reverse(),
+          truncated: boundedAssistant.length > maxMessages,
+        };
+      }
       result.pendingApprovals = extractPendingApprovals(records);
-      result.verified = !!projections?.values && result.turnReason !== null &&
-        !result.superseded && !state.running && !hasPendingWorkQueue(state.queue) && !state.pendingInput?.length &&
+      result.verified = turn.bound && turn.matched && !!projections?.values &&
+        result.turnReason !== null && !result.superseded && !result.goalContinued &&
+        !goalStatus.active && !goalStatus.unknown && !state.running &&
+        !hasPendingWorkQueue(state.queue) && !state.pendingInput?.length &&
         !result.pendingQuestions.length && !result.pendingApprovals.length;
     } catch (error) {
       signal.throwIfAborted();
@@ -759,17 +947,77 @@ export class AntigravityBridgeService {
         ? await controller.wait(waitRequest, signal)
         : await controller.stateController.wait(waitRequest, signal);
 
-    const inspection = waitResult.reason === "timeout" && !waitResult.state?.pendingInput?.length
-      ? { pendingQuestions: [], pendingApprovals: [], turnReason: null, verified: false }
-      : await this.inspectStop(sessionId, waitResult.state, afterSeq, options.requestId, signal);
+    let inspection;
+    if (waitResult.reason === "timeout" && !waitResult.state?.pendingInput?.length) {
+      inspection = {
+        pendingQuestions: [],
+        pendingApprovals: [],
+        turnReason: null,
+        turnError: null,
+        verified: false,
+        superseded: false,
+        goalContinued: false,
+        goalActive: false,
+      };
+      const projAbort = new AbortController();
+      const onOuterAbort = () => projAbort.abort(signal.reason);
+      if (signal?.aborted) projAbort.abort(signal.reason);
+      else signal?.addEventListener("abort", onOuterAbort, { once: true });
+      const projTimer = setTimeout(() => projAbort.abort(new Error("Projection read timed out")), 2000);
+      projTimer.unref?.();
+      try {
+        const projections = await this.readProjections(sessionId, projAbort.signal);
+        if (projections?.values) {
+          inspection.pendingQuestions = extractPendingQuestions(projections);
+          inspection.goalActive = this.inspectGoalActivity(sessionId, projections).active;
+        } else {
+          inspection.questionsUnknown = true;
+        }
+      } catch (error) {
+        signal?.throwIfAborted?.();
+        inspection.questionsUnknown = true;
+        inspection.inspectionError = error instanceof Error ? error.message : String(error);
+      } finally {
+        clearTimeout(projTimer);
+        signal?.removeEventListener("abort", onOuterAbort);
+      }
+    } else {
+      inspection = await this.inspectStop(
+        sessionId,
+        waitResult.state,
+        afterSeq,
+        options.requestId,
+        signal,
+        maxMessages
+      );
+    }
 
-    // A queued prompt may follow another client's answer. Keep only replies to this request.
+    // A queued prompt or goal continuation may follow. Keep only replies bounded to this request.
     let output = waitResult.output;
     if (options.requestId !== undefined) {
-      const records = inspection.superseded || !Number.isInteger(inspection.requestSeq)
-        ? [] : (output?.records ?? []).filter((record) => (record.event ?? record).seq > inspection.requestSeq);
-      output = { ...output, records };
+      if (inspection.superseded || !Number.isInteger(inspection.requestSeq)) {
+        output = { ...output, records: [] };
+      } else if (inspection.boundedOutput && inspection.boundedOutput.records.length > 0) {
+        // When long goal continuations push the original reply out of waitResult.output's
+        // tail window, recover the bounded request-turn replies from durable history.
+        output = inspection.boundedOutput;
+      } else {
+        const records = (output?.records ?? []).filter((record) => {
+          const seq = (record.event ?? record).seq;
+          if (!(seq > inspection.requestSeq)) return false;
+          if (Number.isInteger(inspection.replyThroughSeq) && seq > inspection.replyThroughSeq) {
+            return false;
+          }
+          return true;
+        });
+        output = { ...output, records };
+      }
     }
+    const {
+      replyThroughSeq: _replyThroughSeq,
+      boundedOutput: _boundedOutput,
+      ...publicInspection
+    } = inspection;
     const extracted = extractAssistantReplies(output);
     return {
       sessionId,
@@ -780,7 +1028,7 @@ export class AntigravityBridgeService {
       allAssistantText: extracted.allAssistantText,
       messages: extracted.messages,
       truncated: extracted.truncated,
-      ...inspection,
+      ...publicInspection,
     };
   }
 
@@ -809,6 +1057,7 @@ export class AntigravityBridgeService {
         sessionId,
         {
           afterSeq,
+          requestId: options.requestId,
           timeoutMs: options.timeoutMs,
           maxMessages: options.maxMessages,
         },
@@ -855,7 +1104,7 @@ export class AntigravityBridgeService {
 
   async promptSession(sessionId, options = {}, signal = new AbortController().signal, preparedContent, createdInfo) {
     clientLabel(options.client);
-    await this.checkSessionWorkspace(sessionId, options.workspace);
+    await this.checkSessionWorkspace(sessionId, options.workspace, signal);
     const content = preparedContent ?? await this.prepareContent(options);
     const imageCount = content.filter((part) => part.type === "image").length;
     const controller = this.ctx.sessionController;
@@ -875,6 +1124,9 @@ export class AntigravityBridgeService {
     try {
       try {
         const agent = await this.resolveLiveAgent(sessionId);
+        // Re-verify live working directory after resuming an offline session,
+        // before mutating permissions or model selection.
+        await this.checkSessionWorkspace(sessionId, options.workspace, signal, agent);
         const preState = typeof controller.state === "function"
           ? await controller.state({ sessionId }, signal)
           : await controller.stateController.state({ sessionId }, signal);
@@ -1038,10 +1290,31 @@ export class AntigravityBridgeService {
       const cleanCompletion =
         promptResult.reason === "idle" &&
         promptResult.verified && promptResult.turnReason === "completed" &&
+        !promptResult.goalActive && !promptResult.goalContinued &&
         (promptResult.pendingQuestions?.length ?? 0) === 0 &&
         (promptResult.pendingApprovals?.length ?? 0) === 0;
       if (cleanCompletion) {
         try {
+          const freshProjections = await this.readProjections(sessionId, signal);
+          if (!freshProjections?.values) {
+            throw new Error("Could not verify session projections before auto-archive");
+          }
+          if (
+            Number.isInteger(freshProjections.asOfSeq) &&
+            freshProjections.asOfSeq !== promptResult.state.cursor
+          ) {
+            throw new Error("Session projection advanced before auto-archive");
+          }
+          if (extractPendingQuestions(freshProjections).length > 0) {
+            throw new Error("Session has pending questions before auto-archive");
+          }
+          const goalStatus = this.inspectGoalActivity(sessionId, freshProjections);
+          if (goalStatus.active || goalStatus.unknown) {
+            throw new Error("Session has an active or unverified goal before auto-archive");
+          }
+
+          // Re-check live state immediately before archiveSession so any turn that completed
+          // during the projection await cannot be archived by the earlier request.
           const controller = this.ctx.sessionController;
           const current = typeof controller.state === "function"
             ? await controller.state({ sessionId }, signal)
@@ -1050,6 +1323,10 @@ export class AntigravityBridgeService {
               hasPendingWorkQueue(current.queue) || this.admitting.has(sessionId)) {
             throw new Error("Session changed before auto-archive");
           }
+          const liveGoalStatus = this.inspectGoalActivity(sessionId, freshProjections);
+          if (liveGoalStatus.active || liveGoalStatus.unknown) {
+            throw new Error("Session has an active or unverified goal before auto-archive");
+          }
           await this.archiveSession(sessionId, { stopActivity: false });
           archived = true;
         } catch (error) {
@@ -1057,7 +1334,7 @@ export class AntigravityBridgeService {
           warnings.push(`autoArchive failed: ${archiveSkippedReason}`);
         }
       } else {
-        archiveSkippedReason = `Kept visible (wait=${promptResult.reason}, turn=${promptResult.turnReason ?? "unverified"}, pendingQuestions=${promptResult.pendingQuestions.length}, pendingApprovals=${promptResult.pendingApprovals.length})`;
+        archiveSkippedReason = `Kept visible (wait=${promptResult.reason}, turn=${promptResult.turnReason ?? "unverified"}, goalActive=${Boolean(promptResult.goalActive)}, pendingQuestions=${promptResult.pendingQuestions.length}, pendingApprovals=${promptResult.pendingApprovals.length})`;
       }
     }
 
@@ -1214,7 +1491,7 @@ export class AntigravityBridgeService {
     };
   }
 
-  async answerQuestion(sessionId, options = {}) {
+  async answerQuestion(sessionId, options = {}, signal = new AbortController().signal) {
     const callId = typeof options.callId === "string" ? options.callId.trim() : "";
     if (!callId) {
       throw new BridgeHttpError(400, "bridge/bad-request", "callId is required");
@@ -1223,7 +1500,10 @@ export class AntigravityBridgeService {
       throw new BridgeHttpError(400, "bridge/bad-request", "answers must be a non-empty array");
     }
 
+    await this.checkSessionWorkspace(sessionId, options.workspace, signal);
     const agent = await this.resolveLiveAgent(sessionId);
+    // Re-verify live working directory after resuming an offline session before submitting an answer.
+    await this.checkSessionWorkspace(sessionId, options.workspace, signal, agent);
     const userQuestions =
       softGet(agent.ctx, "userQuestions") ?? softGet(this.ctx, "userQuestions");
     if (!userQuestions) {
@@ -1234,7 +1514,8 @@ export class AntigravityBridgeService {
       );
     }
 
-    const projections = await this.readProjections(sessionId, new AbortController().signal).catch(() => null);
+    const projections = await this.readProjections(sessionId, signal).catch(() => null);
+    signal?.throwIfAborted?.();
     const question = extractPendingQuestions(projections).find((item) => item.callId === callId);
     if (question?.state === "open") {
       throw new BridgeHttpError(409, "bridge/question-open",

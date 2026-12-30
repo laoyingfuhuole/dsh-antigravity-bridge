@@ -10,7 +10,8 @@
 
 - 在任务目录运行 CLI。插件按实际目录逐级向上查找最近的已登记根目录。比如当前目录为 `VSCode/项目甲/src`，若只登记了 `VSCode`，则在 `VSCode` 内创建会话。派发时写清项目相对路径和文件范围。
 - 工作区没有登记、当前目录不可用或同一根目录对应多个工作区时停止。即使只登记了一个无关工作区，也不会借用。禁止为派活临时切换目录。
-- `workspace --json` 只读检查当前匹配。传入 `--workspace` 只能核对当前工作区。跨区的创建、续聊、查询、等待、审批答复和会话管理都会失败。直接调用本机接口也必须提供当前工作目录。
+- `workspace --json` 只读检查当前匹配。传入 `--workspace` 只能核对当前工作区。跨区的创建、续聊、查询、等待、审批答复和会话管理都会失败。续聊及会话操作同时核对会话登记归属与实时执行目录（`workingDirectory`），若会话已切到其他目录或外部 git worktree 则停止。
+- DSH 0.4 工作区的附加资源目录与外部 git worktree 暂不作为自动匹配入口（宿主创建会话时会固定落到工作区主目录）；不在已登记目录树内时需回到原工作区或由用户在 DSH 中登记。
 - 旧版的 `--create-workspace` 和 `createWorkspaceIfMissing: true` 已禁用。升级后同步更新 CLI 与桌面端插件，`doctor` 的 `workspace-policy` 项可确认插件已加载新规则。
 
 ---
@@ -29,7 +30,7 @@
 
 - **完整复用桌面端插件生态**：原生继承你在 DSH 桌面端安装的所有后端能力插件（如 `dsh-browser-use-automation`、`dsh-mnemon` 工作区隔离记忆、`billion-context`、`cc-safety-net`、`agentero-dsh`、`@michengai/dsh-skills-manager` 以及 `~/.dsh/skills/`）。
 - **桌面端侧栏实时可见、随时接管**：通过 DSH 官方 `workspaceRegistry` 与 `sessionController` 创建并挂载会话，桌面端侧栏立即出现对应对话，支持随时打开查看过程、直接插话或接管。
-- **图片附件输入（`--image`）**：直接接入 DSH 原生 `ctx.attachments`，支持传入单张或多张本地图片（PNG / JPEG / WebP / GIF），自动识别魔数 MIME 类型并校验视觉模态。
+- **图片附件输入（`--image`）**：直接接入 DSH 原生 `ctx.attachments`，支持传入单张或多张本地图片（PNG / JPEG / WebP / GIF），自动识别魔数 MIME 类型，视觉模态由 DSH 宿主 `SessionController.prompt` 校验。桥接单图上限 20 MiB，HTTP JSON 请求体上限 25 MiB（通过本地路径传参时不将图片字节计入请求体；直接内联 Base64 时需预留约 33% 编码开销）。
 - **实时流式进度（`--stream` / NDJSON）**：执行长任务时实时输出每一步工具调用（名称与参数预览）、工具结果、审批事件与阶段回复，不再黑盒干等，发现跑偏可随时 `send --steer` 纠偏。
 - **会话归档、置顶与防刷屏**：支持 `archive` / `unarchive` / `pin` / `unpin` 及 `--auto-archive`——一次性跑腿任务成功交卷后自动归档，保持桌面端侧栏清爽；若遇到超时或 `input-required` 则自动保留在侧栏方便排查。
 - **不污染桌面端默认模型 + 新模型自动发现**：委派会话默认走 DeepSeek 官方账号渠道（`deepseek-account/deepseek-flash`，思考强度默认 `high`，支持 `max`），仅作用于该对话本身，**不会修改**你桌面端的全局默认模型设置；通过 `ctx.llm` 动态读取实时模型目录，未来上线新模型无需改代码即可用 `--model` 调用。
@@ -196,8 +197,8 @@ node "$BRIDGE_CLI" run --title "[Antigravity] 后台整理" --async --json "整�
 # 查看运行状态、待答提问与待审批命令
 node "$BRIDGE_CLI" status <sessionId> --json
 
-# 实时挂载观看某个正在执行的会话进度
-node "$BRIDGE_CLI" stream <sessionId> --timeout 300
+# 实时挂载观看某个正在执行的会话进度（可配合 --after-seq 与 --request-id 核验归属）
+node "$BRIDGE_CLI" stream <sessionId> --after-seq <beforeSeq> --request-id <requestId> --timeout 300
 
 # 等待指定请求结束。若另一条消息已接手，会返回 superseded，不把后续回复归给该任务
 node "$BRIDGE_CLI" wait <sessionId> --after-seq <beforeSeq> --request-id <requestId> --timeout 300 --json
@@ -237,7 +238,7 @@ node "$BRIDGE_CLI" answer <sessionId> \
 | `--stream` | 实时流式输出工具调用与事件进展（NDJSON） | 关闭 |
 | `--auto-archive` | 仅在已验证本次轮次正常完成且没有待处理输入时自动归档 | 关闭 |
 | `--async` | 仅入队不阻塞等待结果 | 关闭（默认等待） |
-| `--request-id <id>` | `wait` 核对异步请求的 requestId，配合 `--after-seq` 使用 | 不指定时查看整个会话的结果 |
+| `--request-id <id>` | `wait` / `stream` 核对异步请求的 requestId，配合 `--after-seq` 使用 | 不指定时查看会话级结果且 `verified` 为 `false` |
 | `--timeout <sec>` | 等待超时时间（秒） | `300` |
 | `--steer` | 以 `steer` 模式向正在运行的对话插入纠偏指令 | `queue` |
 | `--json` | 输出原始 JSON（搭配 `--stream` 输出逐行 NDJSON） | 关闭 |
@@ -265,7 +266,7 @@ Authorization: Bearer <token>
 | `POST /run` | 一步完成创建（或续聊）+ 模型/权限配置 + 文本/图片发送 + 可选流式等待与自动归档 |
 | `POST /sessions/:id/prompt` | 向指定会话发送新消息（支持 `images` 与 `stream: true`） |
 | `GET /sessions/:id/state` | 读取会话运行状态、当前模型、权限预设、挂起提问与待审批详情 |
-| `GET /sessions/:id/stream?afterSeq=&timeoutMs=` | 实时流式推送 NDJSON 会话事件直至停止 |
+| `GET /sessions/:id/stream?afterSeq=&requestId=&timeoutMs=` | 实时流式推送 NDJSON 会话事件直至停止，传 `afterSeq` 和 `requestId` 可核验最终回复归属 |
 | `POST /sessions/:id/wait` | 等待会话进入 `idle`、`input-required` 或 `timeout`。传 `afterSeq` 和 `requestId` 可限定回复归属 |
 | `GET /sessions/:id/history?limit=&beforeSeq=&throughSeq=` | 分页读取会话历史记录 |
 | `POST /sessions/:id/archive` | 归档会话（可选 `{ "stopActivity": true }`） |
@@ -281,9 +282,9 @@ Authorization: Bearer <token>
 
 `POST /run`、`POST /sessions` 和 `POST /sessions/:id/prompt` 的 JSON 可带 `client`。工作区同名时可用 ID 核对。同一目录对应多个工作区时停止。即使未提供 workspace，续聊也会核对归属。显式权限切换未确认就会停止投递。CLI 在 JSON 不完整、流中断、缺少 done 或答复未被接收时返回非零退出码。断线请先查原会话，避免重复派发。
 
-- `reason` 描述等待停止的原因。空闲时还要看 `turnReason`（例如 completed、error、aborted、blocked 或 max-tokens）和 `verified`。确认完成后仍需核对实际产物。
-- `superseded` 表示此后有其他输入或轮次，检查 history 再判断。无法核对历史、问题状态或请求 ID 时保留会话。长任务最多回查五页，每页 200 条消息。
-- `pendingQuestions` 包括仍可补答的 continued 问题。open 或审批应由用户在桌面端处理。不同宿主版本能提供的详情可能不同。
+- `reason` 描述等待停止的原因。空闲时还要看 `turnReason`（例如 `completed`、`error`、`aborted`、`blocked` 或 `max-tokens`）、`turnError`（出错时的宿主错误详情）和 `verified`（仅表示请求归属与终态核验；出错轮次若确认归属本请求，`verified` 仍可能为 `true`，但绝不会触发自动归档）。未提供 `requestId` 时 `verified` 恒为 `false`。
+- `superseded` 表示此后有其他用户输入或不明外部回合，检查 history 再判断。若触发 DSH `goal` 自动续轮或存在活跃 `goal`，会保留本请求轮自己的回复区间并标记 `goalContinued` / `goalActive`（同时保持 `verified: false` 并跳过 `--auto-archive`），不把后续 goal 轮文本混入原请求。纯上下文维护消息（如 `compact-checkpoint`）不会清空已记录的结束原因。
+- `pendingQuestions` 包括仍可补答的 `continued` 问题（`wait` 超时后也会限时补读投影；若读取失败会标记 `questionsUnknown: true` 以区分未知与为空）。`open` 或审批应由用户在桌面端处理。不同宿主版本能提供的详情可能不同。
 
 ## 安全说明
 
@@ -294,6 +295,8 @@ Authorization: Bearer <token>
 ---
 
 ## 版本记录
+
+- **`v0.5.1`**：按三方联合复审意见加固边界与生命周期：续聊/会话操作叠加核对在线 `workingDirectory.get(session)` 与离线 `projections.values.workingDirectory` 实时目录（并在恢复离线会话后、改配置前复核）；拆分本轮结束、回复归属与 `goal` 活跃状态（过滤 `compact-checkpoint` 等替换事件、保留原轮回复区间不被 `goal` 续轮清空或混入、归档前复查 `ctx.goals.get(agent)` 与持久投影）；未绑定 `requestId` 时不再报告 `verified: true`，CLI/Socket/`streamSession` 全链路透传 `requestId`；`wait` 超时限时补读 `continued` 待答问题并区分 `questionsUnknown`；透出 `turn/end` 的 `reason.error` 与 `turnError`；为 DSH 原生 `Workspace*Error` / `UserQuestionError` 与非法 `%` 编码补充显式 HTTP 400/404/409 映射；为插件 `close()` 补齐挂起等待中止与短宽限强制收尾，以及启动发布失败时的完整清理。
 
 - **`v0.5.0`**　仅使用调用方当前已登记的工作区。移除工作区创建能力，新增 `workspace` 命令。同一规则覆盖 CLI 和本机接口。旧版客户端需要更新。
 
@@ -307,7 +310,7 @@ Authorization: Bearer <token>
 
 ## 开发与测试
 
-要求 Node.js `>= 22.19` 与 DeepSeek Harness `>= 0.2.0 < 0.5.0-0`，零第三方运行时依赖：
+要求 Node.js `>= 22.19` 与 DeepSeek Harness `>= 0.2.0 < 0.5.0-0`（DSH 插件管理器校验 `engines.dsh` 时启用 `includePrerelease: true`，已在 `0.4.0-rc.2` 实测通过），零第三方运行时依赖：
 
 ```bash
 npm run check:syntax
